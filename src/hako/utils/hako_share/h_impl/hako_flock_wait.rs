@@ -1,111 +1,256 @@
-#include "utils/hako_share/impl/hako_flock_wait.hpp"
+//! Bounded file-lock wait helpers.
+//!
+//! Rust port of the C++ `hako_flock_wait.{hpp,cpp}`. The C++ file-lock acquire
+//! loops until the lock is released, which can block forever. These helpers let
+//! a single thread opt into a *bounded* wait: while a `HakoFlockWaitScope` is
+//! live on the current thread, `hako_flock_wait_checkpoint` raises an error
+//! when the configured timeout elapses or an external interruption flag is
+//! observed, instead of blocking indefinitely.
+//!
+//! The only state involved is thread-local (`wait_enabled` and the active
+//! `HakoFlockWaitOptions`), so this module contains no OS dependency of its own.
+//! The `interrupted` flag is borrowed from the caller and must stay valid for
+//! the lifetime of the active scope.
 
-#include <chrono>
+use core::ptr::NonNull;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-namespace {
-thread_local bool wait_enabled = false;
-thread_local HakoFlockWaitOptions wait_options = {0, nullptr};
+thread_local! {
+    static WAIT_ENABLED: AtomicBool = AtomicBool::new(false);
+    static WAIT_OPTIONS: RefCell<HakoFlockWaitOptions> = RefCell::new(HakoFlockWaitOptions::default());
 }
 
-HakoFlockWaitScope::HakoFlockWaitScope(const HakoFlockWaitOptions& options)
-    : had_previous_(wait_enabled), previous_(wait_options)
-{
-    wait_options = options;
-    wait_enabled = true;
-}
-
-HakoFlockWaitScope::~HakoFlockWaitScope()
-{
-    wait_options = previous_;
-    wait_enabled = had_previous_;
-}
-
-bool hako_flock_wait_is_enabled()
-{
-    return wait_enabled;
-}
-
-uint64_t hako_flock_wait_now_ms()
-{
-    using namespace std::chrono;
-    return static_cast<uint64_t>(
-        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
-}
-
-void hako_flock_wait_checkpoint(uint64_t started_at_ms)
-{
-    if (!wait_enabled) {
-        return;
-    }
-    if ((wait_options.interrupted != nullptr) && (*wait_options.interrupted != 0)) {
-        throw HakoFlockWaitError(
-            HakoFlockWaitErrorType::Interrupted,
-            "file-lock wait interrupted");
-    }
-    const uint64_t now_ms = hako_flock_wait_now_ms();
-    if ((now_ms - started_at_ms) >= wait_options.timeout_ms) {
-        throw HakoFlockWaitError(
-            HakoFlockWaitErrorType::Timeout,
-            "file-lock wait timed out");
-    }
-}
-
-
-// ===== MERGED HEADER FROM src/hako/utils/hako_share/impl/hako_flock_wait.hpp =====
-#ifndef _HAKO_FLOCK_WAIT_HPP_
-#define _HAKO_FLOCK_WAIT_HPP_
-
-#include <cstdint>
-#include <csignal>
-#include <stdexcept>
-
-enum class HakoFlockWaitErrorType {
+/// Classification of a failed bounded file-lock wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HakoFlockWaitErrorType {
     Timeout,
     Interrupted,
     SystemError,
-};
+}
 
-class HakoFlockWaitError : public std::runtime_error {
-public:
-    HakoFlockWaitError(HakoFlockWaitErrorType type, const char* message)
-        : std::runtime_error(message), type_(type)
-    {
+/// Error raised by `hako_flock_wait_checkpoint` when a bounded wait fails.
+///
+/// Mirrors the C++ `HakoFlockWaitError : std::runtime_error`, carrying the
+/// [`HakoFlockWaitErrorType`] from the original `type()` accessor.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct HakoFlockWaitError {
+    error_type: HakoFlockWaitErrorType,
+    message: String,
+}
+
+impl HakoFlockWaitError {
+    pub fn new(error_type: HakoFlockWaitErrorType, message: &str) -> Self {
+        Self { error_type, message: message.to_string() }
     }
 
-    HakoFlockWaitErrorType type() const noexcept
-    {
-        return type_;
+    /// Raised when the configured timeout elapses while waiting.
+    pub fn timeout() -> Self {
+        Self::new(HakoFlockWaitErrorType::Timeout, "file-lock wait timed out")
     }
 
-private:
-    HakoFlockWaitErrorType type_;
-};
+    /// Raised when an external interruption flag is observed while waiting.
+    pub fn interrupted() -> Self {
+        Self::new(HakoFlockWaitErrorType::Interrupted, "file-lock wait interrupted")
+    }
 
-struct HakoFlockWaitOptions {
-    uint32_t timeout_ms;
-    const volatile sig_atomic_t* interrupted;
-};
+    /// The classification of this error.
+    ///
+    /// Mirrors the C++ `HakoFlockWaitError::type()` accessor.
+    pub fn error_type(&self) -> HakoFlockWaitErrorType {
+        self.error_type
+    }
+}
 
-/*
- * Enables bounded file-lock waits for the current thread only. Existing
- * callers which do not create this scope retain the historical blocking
- * behavior.
- */
-class HakoFlockWaitScope {
-public:
-    explicit HakoFlockWaitScope(const HakoFlockWaitOptions& options);
-    ~HakoFlockWaitScope();
+impl std::fmt::Display for HakoFlockWaitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
 
-    HakoFlockWaitScope(const HakoFlockWaitScope&) = delete;
-    HakoFlockWaitScope& operator=(const HakoFlockWaitScope&) = delete;
+impl std::error::Error for HakoFlockWaitError {}
 
-private:
-    bool had_previous_;
-    HakoFlockWaitOptions previous_;
-};
+/// Options that configure a bounded file-lock wait for the current thread.
+///
+/// Mirrors the C++ `HakoFlockWaitOptions` struct. `interrupted` borrows a
+/// caller-owned counter that the waiter polls: when it is non-zero the wait is
+/// considered interrupted. The C++ field was a `const volatile sig_atomic_t*`,
+/// represented here as a non-owning pointer to an `AtomicI32`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HakoFlockWaitOptions {
+    pub timeout_ms: u32,
+    pub interrupted: Option<NonNull<AtomicI32>>,
+}
 
-bool hako_flock_wait_is_enabled();
-uint64_t hako_flock_wait_now_ms();
-void hako_flock_wait_checkpoint(uint64_t started_at_ms);
+/// RAII scope that enables a bounded file-lock wait for the current thread.
+///
+/// Constructing a scope restores the previous thread-local state on drop, so
+/// scopes may be nested and only the innermost active scope is observed while
+/// it is live. Mirrors the C++ `HakoFlockWaitScope`.
+pub struct HakoFlockWaitScope {
+    had_previous: bool,
+    previous_options: HakoFlockWaitOptions,
+}
 
-#endif /* _HAKO_FLOCK_WAIT_HPP_ */
+impl HakoFlockWaitScope {
+    pub fn new(options: HakoFlockWaitOptions) -> Self {
+        let previous_options = WAIT_OPTIONS.with(|cell| cell.borrow().clone());
+        let had_previous = WAIT_ENABLED.with(|cell| cell.swap(true, Ordering::Relaxed));
+        WAIT_OPTIONS.with(|cell| *cell.borrow_mut() = options);
+        Self { had_previous, previous_options }
+    }
+}
+
+impl Drop for HakoFlockWaitScope {
+    fn drop(&mut self) {
+        WAIT_OPTIONS.with(|cell| *cell.borrow_mut() = self.previous_options);
+        WAIT_ENABLED.with(|cell| cell.store(self.had_previous, Ordering::Relaxed));
+    }
+}
+
+/// Returns `true` when a bounded file-lock wait is currently active on the
+/// calling thread. Returns `false` by default, preserving the historical
+/// blocking behaviour for callers that never create a scope.
+pub fn hako_flock_wait_is_enabled() -> bool {
+    WAIT_ENABLED.with(|cell| cell.load(Ordering::Relaxed))
+}
+
+/// Returns the current time as milliseconds since the UNIX epoch.
+pub fn hako_flock_wait_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Inspects a waiting acquire at a checkpoint.
+///
+/// Returns `Ok(())` when the wait may continue. When a bounded wait is not
+/// enabled on the current thread it always returns `Ok(())`. Otherwise it
+/// returns an error if an external interruption flag is set or if the
+/// configured timeout (measured against `started_at_ms`) has elapsed.
+///
+/// Mirrors the C++ `hako_flock_wait_checkpoint`, whose interruption check
+/// precedes the timeout check.
+pub fn hako_flock_wait_checkpoint(started_at_ms: u64) -> Result<(), HakoFlockWaitError> {
+    if !hako_flock_wait_is_enabled() {
+        return Ok(());
+    }
+
+    let options = WAIT_OPTIONS.with(|cell| cell.borrow().clone());
+
+    if let Some(interrupted) = options.interrupted {
+        // SAFETY: the pointer is borrowed from the caller and guaranteed valid
+        // for the lifetime of the active scope, so the deref below is sound.
+        // The C++ code dereferenced the same raw pointer without guarding.
+        let value = unsafe { (*interrupted.as_ref()).load(Ordering::Acquire) };
+        if value != 0 {
+            return Err(HakoFlockWaitError::interrupted());
+        }
+    }
+
+    let now_ms = hako_flock_wait_now_ms();
+    if now_ms.saturating_sub(started_at_ms) >= options.timeout_ms as u64 {
+        return Err(HakoFlockWaitError::timeout());
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_by_default() {
+        // Existing callers remain in blocking mode unless a scope is created.
+        assert!(!hako_flock_wait_is_enabled());
+        assert!(hako_flock_wait_checkpoint(0).is_ok());
+    }
+
+    #[test]
+    fn scope_enables_and_checkpoint_passes_when_not_elapsed() {
+        let _scope = HakoFlockWaitScope::new(HakoFlockWaitOptions {
+            timeout_ms: 1000,
+            interrupted: None,
+        });
+        assert!(hako_flock_wait_is_enabled());
+        // A freshly started wait must not time out.
+        assert!(hako_flock_wait_checkpoint(hako_flock_wait_now_ms()).is_ok());
+    }
+
+    #[test]
+    fn timeout_fires_when_elapsed() {
+        let _scope = HakoFlockWaitScope::new(HakoFlockWaitOptions {
+            timeout_ms: 80,
+            interrupted: None,
+        });
+        // Backdate the start time so the elapsed window is already exceeded.
+        let err = hako_flock_wait_checkpoint(0).unwrap_err();
+        assert_eq!(err.error_type(), HakoFlockWaitErrorType::Timeout);
+    }
+
+    #[test]
+    fn interrupted_fires_before_timeout() {
+        let interrupted = AtomicI32::new(1);
+        let _scope = HakoFlockWaitScope::new(HakoFlockWaitOptions {
+            timeout_ms: 1000,
+            interrupted: Some(NonNull::from(&interrupted)),
+        });
+        // Interruption takes precedence over the not-yet-reached timeout.
+        let err = hako_flock_wait_checkpoint(hako_flock_wait_now_ms()).unwrap_err();
+        assert_eq!(err.error_type(), HakoFlockWaitErrorType::Interrupted);
+    }
+
+    #[test]
+    fn interrupted_flag_not_set_passes() {
+        let interrupted = AtomicI32::new(0);
+        let _scope = HakoFlockWaitScope::new(HakoFlockWaitOptions {
+            timeout_ms: 1000,
+            interrupted: Some(NonNull::from(&interrupted)),
+        });
+        // A clear flag and a fresh start time must allow the wait to proceed.
+        assert!(hako_flock_wait_checkpoint(hako_flock_wait_now_ms()).is_ok());
+    }
+
+    #[test]
+    fn scope_restores_disabled_state_on_drop() {
+        {
+            let _scope = HakoFlockWaitScope::new(HakoFlockWaitOptions {
+                timeout_ms: 1000,
+                interrupted: None,
+            });
+            assert!(hako_flock_wait_is_enabled());
+        }
+        assert!(!hako_flock_wait_is_enabled());
+    }
+
+    #[test]
+    fn nesting_restores_previous_options() {
+        let inner_scope = HakoFlockWaitScope::new(HakoFlockWaitOptions {
+            timeout_ms: 5000,
+            interrupted: None,
+        });
+        {
+            let _outer = HakoFlockWaitScope::new(HakoFlockWaitOptions {
+                timeout_ms: 10,
+                interrupted: None,
+            });
+        // While the outer scope is live, its tighter timeout governs.
+        assert!(hako_flock_wait_checkpoint(hako_flock_wait_now_ms()).is_ok());
+        }
+        // On outer drop the inner (5000ms) scope is restored; a fresh start
+        // still fits within its window.
+        assert!(hako_flock_wait_is_enabled());
+        assert!(hako_flock_wait_checkpoint(hako_flock_wait_now_ms()).is_ok());
+    }
+
+    #[test]
+    fn display_and_error_trait_present() {
+        let err = HakoFlockWaitError::timeout();
+        assert!(err.to_string().contains("timed out"));
+        // `Box<dyn Error>` compatibility.
+        let _boxed: Box<dyn std::error::Error> = Box::new(err);
+    }
+}
