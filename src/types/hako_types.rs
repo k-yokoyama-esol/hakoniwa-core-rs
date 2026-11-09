@@ -9,27 +9,30 @@ pub type HakoAssetIdType = i32;
 pub type HakoPduChannelIdType = i32;
 
 /// Fixed-length string for shared memory compatibility
+///
+/// The data buffer is `HAKO_FIXED_STRLEN_MAX + 1` bytes to match the C++
+/// `char data[HAKO_FIXED_STRLEN_MAX + 1]` member. `sizeof` must be 264.
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct HakoFixedStringType {
     pub len: u32,
-    pub data: [u8; 256],
+    pub data: [u8; 257],
 }
 
 impl Default for HakoFixedStringType {
     fn default() -> Self {
         Self {
             len: 0,
-            data: [0; 256],
+            data: [0; 257],
         }
     }
 }
 
 impl HakoFixedStringType {
     pub fn from_str(s: &str) -> Self {
-        let mut data = [0u8; 256];
+        let mut data = [0u8; 257];
         let bytes = s.as_bytes();
-        let len = bytes.len().min(255);
+        let len = bytes.len().min(HAKO_FIXED_STRLEN_MAX);
         data[..len].copy_from_slice(&bytes[..len]);
         Self {
             len: len as u32,
@@ -47,11 +50,25 @@ impl HakoFixedStringType {
 }
 
 /// Asset lifecycle callbacks
-#[derive(Debug, Clone, Default)]
+///
+/// C++ layout: three non-nullable `void (*)()` function pointers, 8 bytes
+/// each (24 bytes total). Using `Option<fn()>` here adds per-pointer null
+/// padding and inflates the struct, breaking binary compatibility. Store
+/// raw `fn()` pointers instead; a null pointer is a valid "no callback".
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct AssetCallbackType {
-    pub start: Option<fn()>,
-    pub stop: Option<fn()>,
-    pub reset: Option<fn()>,
+    pub start: fn(),
+    pub stop: fn(),
+    pub reset: fn(),
+}
+
+impl Default for AssetCallbackType {
+    fn default() -> Self {
+        // Null function pointers represent "no callback".
+        let null: fn() = unsafe { core::mem::transmute(0usize) };
+        Self { start: null, stop: null, reset: null }
+    }
 }
 
 /// Simulation state enumeration
@@ -81,4 +98,4 @@ pub enum HakoSimulationAssetEventType {
     Count = 5,
 }
 
-pub const HAKO_FIXED_STRLEN_MAX: usize = 255;
+pub const HAKO_FIXED_STRLEN_MAX: usize = 256;

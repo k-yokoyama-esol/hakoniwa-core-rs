@@ -2,8 +2,13 @@
 
 use crate::data::hako_master_data::HakoPduMetaDataType;
 use crate::types::hako_types::HakoPduChannelIdType;
+use crate::config::HAKO_PDU_CHANNEL_MAX;
 
-pub const HAKO_PDU_CHANNEL_MAX: usize = 256;
+/// Maximum PDU channels per asset. Must match C++ `HAKO_PDU_CHANNEL_MAX` = 8192
+/// for binary compatibility with the master/asset process. Overridable at build
+/// time via env var `HAKO_PDU_CHANNEL_MAX`. This re-exports the canonical
+/// constant defined in `crate::config` (single source of truth).
+pub use crate::config::HAKO_PDU_CHANNEL_MAX as _HAKO_PDU_CHANNEL_MAX;
 pub const HAKO_PDU_DATA_MAX_CHANNELS: usize = 64;
 
 /// PDU channel metadata

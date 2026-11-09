@@ -1,6 +1,8 @@
 //! Base data structures for hakoniwa simulation
 
-use crate::types::hako_types::{HakoTimeType, HakoAssetIdType, HakoFixedStringType, AssetCallbackType};
+use crate::types::hako_types::{
+    HakoTimeType, HakoAssetIdType, HakoFixedStringType, AssetCallbackType, HakoPduChannelIdType,
+};
 
 /// Time configuration for simulation
 #[repr(C)]
@@ -53,6 +55,36 @@ pub struct HakoAssetEntryEventType {
     pub event: HakoAssetEventType,
     pub event_feedback: bool,
     pub semid: i32,
+}
+
+// --- PDU channel structures (shared-memory layouts) -------------------------
+//
+// These mirror the C++ `HakoPduChannelType`, `HakoPduChannelMapType` and
+// `HakoTimeModeType` definitions so the PDU meta-data struct stays ABI-compatible.
+
+/// Logical PDU channel descriptor: offset + size within the PDU data segment.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HakoPduChannelType {
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// Logical PDU channel map entry: robot name and its logical channel id.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HakoPduChannelMapType {
+    pub robo_name: HakoFixedStringType,
+    pub logical_channel_id: HakoPduChannelIdType,
+}
+
+/// Time control mode for the simulation clock.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HakoTimeModeType {
+    Master = 0,
+    Asset = 1,
+    Num = 2,
 }
 
 /// Atomic operations for shared memory

@@ -38,7 +38,15 @@ mod tests {
 
     #[test]
     fn test_master_data_default() {
-        let master_data = HakoMasterDataType::default();
+        // The master-data struct is several MB (PDU busy-flag tables live
+        // inside it), so allocate a zeroed box directly on the heap to avoid
+        // copying the whole struct through the stack.
+        let master_data: Box<HakoMasterDataType> = unsafe {
+            let layout = std::alloc::Layout::new::<HakoMasterDataType>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut HakoMasterDataType;
+            assert!(!ptr.is_null());
+            Box::from_raw(ptr)
+        };
         assert_eq!(master_data.master_pid, 0);
         assert_eq!(master_data.asset_num, 0);
         assert_eq!(master_data.state as i32, 0);
@@ -46,6 +54,7 @@ mod tests {
 
     #[test]
     fn test_max_asset_num() {
-        assert_eq!(HAKO_DATA_MAX_ASSET_NUM, 64);
+        // Must match C++ `HAKO_DATA_MAX_ASSET_NUM` = 16 for ABI.
+        assert_eq!(HAKO_DATA_MAX_ASSET_NUM, 16);
     }
 }
