@@ -6,3 +6,4 @@
 pub mod hako_config_loader;
 pub mod hako_clock;
 pub mod hako_string;
+pub mod hako_share;
