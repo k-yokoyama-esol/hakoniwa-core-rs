@@ -86,6 +86,20 @@ pub enum HakoSimulationStateType {
     Count = 8,
 }
 
+impl HakoSimulationStateType {
+    /// All variants of the enum.
+    pub const VARIANTS: [HakoSimulationStateType; 8] = [
+        HakoSimulationStateType::Stopped,
+        HakoSimulationStateType::Runnable,
+        HakoSimulationStateType::Running,
+        HakoSimulationStateType::Stopping,
+        HakoSimulationStateType::Resetting,
+        HakoSimulationStateType::Error,
+        HakoSimulationStateType::Terminated,
+        HakoSimulationStateType::Any,
+    ];
+}
+
 /// Simulation asset event enumeration
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
