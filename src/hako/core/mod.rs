@@ -4,4 +4,5 @@
 //! Stub files (still written in C++) are intentionally *not* declared as
 //! modules so they are left untouched until they are ready to port.
 
+pub mod context;
 pub mod simulation;
