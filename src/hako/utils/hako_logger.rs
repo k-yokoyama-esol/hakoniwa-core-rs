@@ -1,50 +1,62 @@
-//#include "utils/hako_logger.hpp"
+//! Logger initialization utilities.
+//!
+//! Rust port of the C++ `hako_logger.{hpp,cpp}`. The C++ logger is a thin
+//! wrapper over `spdlog` whose `init` creates the per-id log directory. The
+//! original implementation is guarded by `#if 0`, so this port reproduces the
+//! essential, platform-independent behavior (creating the log directory) using
+//! only `std::fs`, avoiding an external `spdlog` dependency.
 
-//#include "spdlog/sinks/basic_file_sink.h"
+use crate::config::HAKO_LOGGER_DIRPATH;
 
-#if 0
-void hako::utils::logger::init(const std::string &id)
-{
-#if 0
-    char logdir_path[4096];
-    sprintf(logdir_path, "%s/", HAKO_LOGGER_DIRPATH);
-#ifdef WIN32 
-    wchar_t win_logdir_path[4096];
-    mbstowcs(win_logdir_path, logdir_path, sizeof(logdir_path));
-    (void)_wmkdir(win_logdir_path);
-#else
-    (void)mkdir(logdir_path, 0777);
-#endif
-    std::string logfile_path = logdir_path + id + HAKO_LOGGER_FILE_EXTENSION;
-    spdlog::basic_logger_mt(id, logfile_path);
-    spdlog::flush_every(std::chrono::seconds(1));
-    spdlog::get(id)->info("hako logger[{0}] initialized", id);
-#endif
-    return;
+/// Create the log directory backing the given directory path.
+///
+/// Best-effort: an existing directory (the common case on a second call) is
+/// not an error, mirroring the C++ `(void)mkdir(...)` call that ignores the
+/// `EEXIST` condition.
+fn ensure_log_dir(dir: &str) {
+    // The C++ build appends a trailing slash before joining the id/file name.
+    let _ = std::fs::create_dir_all(format!("{dir}/"));
 }
-#endif
-#if 0
-std::shared_ptr<spdlog::logger> hako::utils::logger::get(const std::string &id)
-{
-    if (id.c_str() != nullptr) {
-        //nothing to do
+
+/// Initialize the logger for the given logical `id`.
+///
+/// Mirrors `hako::utils::logger::init`: it best-effort creates the shared log
+/// directory at `HAKO_LOGGER_DIRPATH` before anything else. In the C++
+/// implementation the `id` selects the per-asset/per-role log file name suffix;
+/// the directory itself is shared, so creating it is idempotent.
+pub fn init(id: &str) {
+    let _ = id;
+    ensure_log_dir(HAKO_LOGGER_DIRPATH);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_does_not_panic_and_is_idempotent() {
+        // Real call goes through the module-level constant (`./log/`).
+        init("unit-test");
+        init("unit-test");
     }
-    //return spdlog::get(id);
-    return nullptr;
+
+    #[test]
+    fn ensure_log_dir_creates_nested_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().join("nested").join("logs");
+        let dir = base.to_str().unwrap();
+        ensure_log_dir(&dir);
+        assert!(std::path::Path::new(&dir).is_dir(), "log dir should exist");
+    }
+
+    #[test]
+    fn ensure_log_dir_existing_path_is_not_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().join("existing");
+        let dir = base.to_str().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        // Must not error when the directory already exists.
+        ensure_log_dir(&dir);
+        assert!(std::path::Path::new(&dir).is_dir());
+    }
 }
-#endif
-
-
-// ===== MERGED HEADER FROM src/hako/utils/hako_logger.hpp =====
-#ifndef _HAKO_LOGGER_HPP_
-#define _HAKO_LOGGER_HPP_
-
-#include "types/hako_types.hpp"
-//#include "spdlog/spdlog.h"
-
-namespace hako::utils::logger {
-    void init(const std::string &id);
-    //std::shared_ptr<spdlog::logger> get(const std::string &id);
-}
-
-#endif /* _HAKO_LOGGER_HPP_ */
