@@ -4,5 +4,6 @@
 //! Stub files (still written in C++) are intentionally *not* declared as
 //! modules so they are left untouched until they are ready to port.
 
+pub mod hako_flock;
 pub mod hako_flock_wait;
 pub mod hako_master_lock_helpers;
