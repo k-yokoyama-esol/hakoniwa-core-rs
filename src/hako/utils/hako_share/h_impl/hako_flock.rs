@@ -130,6 +130,29 @@ impl HakoFlockObject {
         }
     }
 
+    /// Tries to acquire the lock without blocking and returns the C++-style
+    /// status: `0` when acquired, `1` when already held, `-1` on a system
+    /// error.
+    ///
+    /// This is the machine-readable contract consumed by
+    /// `hako::utils::sem::flock::inspect_master_lock`, which distinguishes a
+    /// contended lock (`1` → `Contention`) from a system-level failure (`-1` →
+    /// `System`). Mirrors the C++ `hako_flock_try_acquire`.
+    pub fn try_acquire_status(&mut self) -> i32 {
+        if self.lock_count > 0 {
+            self.lock_count += 1;
+            return 0;
+        }
+        match flock(self.fd, FlockArg::LockExclusiveNonblock) {
+            Ok(()) => {
+                self.lock_count = 1;
+                0
+            }
+            Err(Errno::EWOULDBLOCK) | Err(Errno::EINTR) => 1,
+            Err(_) => -1,
+        }
+    }
+
     /// Releases a previously acquired lock. When the nesting depth reaches
     /// zero the POSIX lock is actually released.
     ///
@@ -234,9 +257,19 @@ impl Drop for HakoFlockObject {
 ///
 /// Returns `None` if the file could not be created or opened for use.
 ///
-/// Mirrors the C++ `hako_flock_create`.
+/// Mirrors the C++ `hako_flock_create`, which sizes the backing file to
+/// `sizeof(int) * HAKO_CONFIG_MAX_SEM` bytes (the semaphore index table).
 pub fn create(path: &str) -> Option<HakoFlockObject> {
-    let default_size = std::mem::size_of::<i32>() * HAKO_CONFIG_MAX_SEM;
+    create_with_size(path, std::mem::size_of::<i32>() * HAKO_CONFIG_MAX_SEM)
+}
+
+/// Creates a new lock, allocating the backing file with an explicit initial
+/// size in bytes.
+///
+/// Returns `None` if the file could not be created or opened for use. Used by
+/// the master lock, which needs a file large enough to hold the master-lock
+/// metadata block that follows the semaphore index table.
+pub fn create_with_size(path: &str, create_size: usize) -> Option<HakoFlockObject> {
     let oflag = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL;
     let fd = match nix_open(path, oflag, Mode::from_bits_truncate(0o644)) {
         Ok(fd) => fd,
@@ -256,8 +289,8 @@ pub fn create(path: &str) -> Option<HakoFlockObject> {
         }
     };
 
-    // Resize the file to the default size.
-    if Errno::result(unsafe { ftruncate(fd, default_size as i64) }).is_err() {
+    // Resize the file to the requested size.
+    if Errno::result(unsafe { ftruncate(fd, create_size as i64) }).is_err() {
         eprintln!("ERROR: can not set size of flock file:{}: {}", path, Errno::last());
         let _ = unsafe { close(fd) };
         return None;

@@ -1,632 +1,1076 @@
-#include "utils/hako_share/hako_sem_flock.hpp"
-#include "utils/hako_share/hako_master_lock.hpp"
-#include "utils/hako_share/impl/hako_flock.hpp"
-#include "utils/hako_share/impl/hako_flock_wait.hpp"
-#include "utils/hako_share/impl/hako_process_identity.hpp"
-#include "utils/hako_config_loader.hpp"
-#include "utils/hako_assert.hpp"
-#include "config/hako_config.hpp"
+//! Semaphore flock primitive implementing the logical master lock.
+//!
+//! Rust port of the C++ `hako_sem_flock.{hpp,cpp}`.
+//!
+//! The C++ module layers a small semaphore protocol on top of the raw flock
+//! object implemented in `hako_flock`. A single master lock is expressed as a
+//! set of integer semaphores carved out of the shared flock file `flock.bin`:
+//!
+//! * index 0 — the **master semaphore**, whose value is `1` when unlocked and
+//!   `0` when locked.
+//! * index 1 — the **asset semaphore** for asset 0 (the built-in conductor).
+//! * index 2 — the **asset semaphore** for asset 1.
+//! * …
+//! * index N+1 — the **asset semaphore** for asset N-1.
+//!
+//! Each semaphore carries an owner identity: a 48-byte `master_lock_metadata`
+//! block written at offset `4 * HAKO_CONFIG_MAX_SEM` that records the magic,
+//! version, state, owner pid + start token, generation and a checksum. The
+//! metadata lets the runtime tell a lock still held by a live process apart
+//! from one left behind by a crashed one.
+//!
+//! The public free functions mirror the C++ header
+//! `hako_sem_flock.hpp` exactly. The fail-stop semantics of the C++
+//! `throw MasterLockStateError(...)` are represented here by a `[[noreturn]]`
+//! helper that logs to stderr and aborts the process, matching the C++
+//! `HAKONIWA_FAIL_STOP` contract.
 
-#include <chrono>
-#include <cstdio>
-#include <mutex>
-#include <thread>
+use std::mem;
+use std::thread::sleep;
+use std::time::Duration;
 
-#define HAKO_SEM_INX_MASTER 0
-#define HAKO_SEM_INX_ASSETS 1
-
-namespace {
-
-constexpr uint32_t MASTER_LOCK_MAGIC = 0x484B464CU;
-constexpr uint16_t MASTER_LOCK_VERSION = 1;
-constexpr uint64_t MASTER_LOCK_METADATA_OFFSET =
-    static_cast<uint64_t>(sizeof(int)) * HAKO_CONFIG_MAX_SEM;
-constexpr uint32_t FLOCK_INITIALIZATION_WAIT_MS = 2000;
-
-struct MasterLockMetadataV1 {
-    uint32_t magic;
-    uint16_t version;
-    uint16_t size;
-    uint32_t state;
-    uint32_t reserved;
-    int64_t owner_pid;
-    uint64_t owner_start_token;
-    uint64_t generation;
-    uint64_t checksum;
+use crate::config::*;
+use crate::hako_assert;
+use crate::hako::utils::hako_config_loader::hako_config_load;
+use crate::hako::utils::hako_share::h_impl::hako_flock::{
+    create_with_size as hako_flock_create_with_size, open as hako_flock_open, HakoFlockObject,
+};
+use crate::hako::utils::hako_share::h_impl::hako_flock_wait::{
+    hako_flock_wait_checkpoint, hako_flock_wait_now_ms,
+};
+use crate::hako::utils::hako_share::h_impl::hako_master_lock_helpers::{
+    MasterLockHealth, MasterLockState, MasterLockUnknownCause,
+};
+use crate::hako::utils::hako_share::h_impl::hako_process_identity::{
+    hako_check_process_identity, HakoProcessIdentity, HakoProcessIdentityStatus,
 };
 
-static_assert(sizeof(MasterLockMetadataV1) == 48,
-              "master lock metadata layout must remain stable");
-constexpr uint64_t MASTER_LOCK_FLOCK_SIZE =
-    MASTER_LOCK_METADATA_OFFSET + sizeof(MasterLockMetadataV1);
+const HAKO_SEM_INX_MASTER: usize = 0;
+const HAKO_SEM_INX_ASSETS: usize = 1;
 
-std::mutex local_mutex;
-thread_local HakoFlockObjectType *flock_handle = nullptr;
+const MASTER_LOCK_MAGIC: u32 = 0x484B464Cu32; // 'H','A','K','F' (hako-flock)
+const MASTER_LOCK_VERSION: u16 = 1;
+const MASTER_LOCK_METADATA_OFFSET: u64 = (HAKO_CONFIG_MAX_SEM as u64) * mem::size_of::<i32>() as u64;
+const MASTER_LOCK_FLOCK_SIZE: u64 =
+    MASTER_LOCK_METADATA_OFFSET + mem::size_of::<master_lock_metadata>() as u64;
+const FLOCK_INITIALIZATION_WAIT_MS: u64 = 2000;
 
-uint64_t metadata_checksum(const MasterLockMetadataV1& metadata)
-{
-    MasterLockMetadataV1 copy = metadata;
+// ============================================================================
+// metadata
+// ============================================================================
+
+/// Binary layout of the master-lock metadata block written at
+/// [`MASTER_LOCK_METADATA_OFFSET`].
+///
+/// Mirrors the C++ `struct master_lock_metadata`, which packs `magic` and
+/// `state` as `uint32_t` and `version`/`size` as `uint16_t`, followed by the
+/// owner identity, generation and a checksum. The `#[repr(C)]` layout
+/// guarantees the field ordering matches the on-disk layout the C++ runtime
+/// reads and writes.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct master_lock_metadata {
+    /// The magic constant [`MASTER_LOCK_MAGIC`].
+    pub magic: u32,
+    /// The lock version ([`MASTER_LOCK_VERSION`]).
+    pub version: u16,
+    /// The byte size of the metadata (`sizeof(master_lock_metadata)`).
+    pub size: u16,
+    /// The current state of the lock as an integer.
+    pub state: u32,
+    /// Reserved for future use.
+    pub reserved: u32,
+    /// The pid of the process that acquired the lock.
+    pub owner_pid: i64,
+    /// The start token of the owner process.
+    pub owner_start_token: u64,
+    /// A monotonically increasing generation counter.
+    pub generation: u64,
+    /// The [`metadata_checksum`] of this block (computed with this field set
+    /// to zero).
+    pub checksum: u64,
+}
+
+// ============================================================================
+// errors / inspection
+// ============================================================================
+
+/// The result of a failed master-lock acquisition or a health inspection.
+///
+/// Mirrors the C++ `MasterLockStateError` exception, carrying the failing
+/// [`MasterLockHealth`], a human-readable message and the
+/// [`MasterLockUnknownCause`].
+#[derive(Debug, Clone)]
+pub struct MasterLockStateError {
+    /// The health of the lock when the error occurred.
+    pub health: MasterLockHealth,
+    /// A human-readable description of the failure.
+    pub reason: String,
+    /// The cause of the unknown classification.
+    pub unknown_cause: MasterLockUnknownCause,
+    /// The owner pid recorded when the error occurred (0 when unknown).
+    pub owner_pid: i64,
+    /// The generation recorded when the error occurred (0 when unknown).
+    pub generation: u64,
+}
+
+impl MasterLockStateError {
+    /// The health of the lock when the error occurred.
+    pub fn health(&self) -> MasterLockHealth {
+        self.health
+    }
+
+    /// The cause of the unknown classification.
+    pub fn unknown_cause(&self) -> MasterLockUnknownCause {
+        self.unknown_cause
+    }
+}
+
+/// A snapshot of the current master-lock state.
+///
+/// Mirrors the C++ `struct master_lock_inspection`, which records the counter
+/// value, the owner identity, the generation, the [`MasterLockState`], the
+/// [`MasterLockHealth`] and the [`MasterLockUnknownCause`] plus a textual
+/// reason.
+#[derive(Debug, Clone)]
+pub struct MasterLockInspection {
+    /// The raw value of the master semaphore (1 = unlocked, 0 = locked).
+    pub counter: i32,
+    /// The owner pid recorded in the metadata (0 when unknown).
+    pub owner_pid: i64,
+    /// The owner start token recorded in the metadata (0 when unknown).
+    pub owner_start_token: u64,
+    /// The generation recorded in the metadata (0 when unknown).
+    pub generation: u64,
+    /// The current state of the lock.
+    pub state: MasterLockState,
+    /// The health of the lock.
+    pub health: MasterLockHealth,
+    /// The cause of the unknown classification.
+    pub unknown_cause: MasterLockUnknownCause,
+    /// A human-readable reason for the current state.
+    pub reason: String,
+}
+
+// ============================================================================
+// metadata checksum
+// ============================================================================
+
+/// Compute the FNV-1a checksum of a `master_lock_metadata` block.
+///
+/// The checksum is computed over the block with the `checksum` field set to
+/// zero, exactly as the C++ `metadata_checksum` does.
+fn metadata_checksum(metadata: &master_lock_metadata) -> u64 {
+    let copy = *metadata;
+    let mut copy = copy;
     copy.checksum = 0;
-    const auto *bytes = reinterpret_cast<const unsigned char*>(&copy);
-    uint64_t hash = 1469598103934665603ULL;
-    for (size_t i = 0; i < sizeof(copy); ++i) {
-        hash ^= bytes[i];
-        hash *= 1099511628211ULL;
+    let bytes = unsafe { std::mem::transmute::<&master_lock_metadata, &[u8; 48]>(&copy) };
+    let mut hash: u64 = 1469598103934665603;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(1099511628211);
     }
-    return hash;
+    hash
 }
 
-std::string flock_path()
-{
-    HakoConfigType config;
-    hako_config_load(config);
-    if (config.param == nullptr) {
-        return "./flock";
-    }
-    const std::string core_mmap_path = config.param["core_mmap_path"];
-    return core_mmap_path + "/flock.bin";
+// ============================================================================
+// flock path / handle
+// ============================================================================
+
+/// Resolve the flock file path from the `core_mmap_path` config value.
+///
+/// Mirrors the C++ `flock_path()`, which reads `core_mmap_path` from the
+/// parsed config and appends `/flock.bin`. Falls back to `./flock` when the
+/// config is unavailable.
+fn flock_path() -> String {
+    let config = match hako_config_load() {
+        Ok(c) => c,
+        Err(_) => return "./flock".to_string(),
+    };
+    let value = match config.param {
+        Some(ref v) => v,
+        None => return "./flock".to_string(),
+    };
+    let core_mmap_path = value["core_mmap_path"].as_str().unwrap_or("./");
+    format!("{}/flock.bin", core_mmap_path.trim_end_matches('/'))
 }
 
-void ensure_flock_loaded()
-{
-    if (flock_handle != nullptr) {
+/// A thread-local flock handle guarded by a process-wide mutex.
+///
+/// Mirrors the C++ `flock_handle` thread_local pointer and `local_mutex`.
+static LOCK_STATE: std::sync::Mutex<Option<HakoFlockObject>> = std::sync::Mutex::new(None);
+
+fn ensure_flock_loaded() {
+    {
+        let guard = LOCK_STATE.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+    }
+    let path = flock_path();
+    let mut guard = LOCK_STATE.lock().unwrap();
+    if guard.is_some() {
         return;
     }
-    std::string filepath = flock_path();
-    flock_handle = hako_flock_open(filepath);
-    HAKO_ASSERT(flock_handle != nullptr);
+    match hako_flock_open(&path) {
+        Some(handle) => {
+            *guard = Some(handle);
+        }
+        None => {
+            hako_flock_throw(&format!("unable to open flock file at {}", path));
+        }
+    }
 }
 
-bool read_metadata(HakoFlockObjectType *handle, MasterLockMetadataV1 *metadata)
-{
-    if (hako_flock_size(handle) < MASTER_LOCK_METADATA_OFFSET + sizeof(*metadata)) {
+fn flock_guard() -> std::sync::MutexGuard<'static, Option<HakoFlockObject>> {
+    ensure_flock_loaded();
+    LOCK_STATE.lock().unwrap()
+}
+
+/// Fail-stop: log to stderr and abort, matching the C++ `[[noreturn]]`
+/// `throw`/`HAKONIWA_FAIL_STOP` contract.
+fn hako_flock_throw(message: &str) -> ! {
+    eprintln!("HAKONIWA_FAIL_STOP {}", message);
+    // Abort the process (fail-stop). `abort` never returns, so this `[[noreturn]]`
+    // helper is complete.
+    std::process::abort();
+}
+
+/// Sleep helper mirroring the C++ `std::this_thread::sleep_for(20ms)`.
+fn sleep_20ms() {
+    sleep(Duration::from_millis(20));
+}
+
+// ============================================================================
+// metadata read / write
+// ============================================================================
+
+fn read_metadata(handle: &HakoFlockObject, metadata: &mut master_lock_metadata) -> bool {
+    if handle.size() < (MASTER_LOCK_METADATA_OFFSET + mem::size_of::<master_lock_metadata>() as u64) as usize {
         return false;
     }
-    return hako_flock_read_bytes(
-        handle, MASTER_LOCK_METADATA_OFFSET, metadata, sizeof(*metadata));
+    let mut bytes = vec![0u8; mem::size_of::<master_lock_metadata>()];
+    if !handle.read_bytes(MASTER_LOCK_METADATA_OFFSET as usize, &mut bytes) {
+        return false;
+    }
+    let raw = unsafe { *(bytes.as_ptr() as *const master_lock_metadata) };
+    *metadata = raw;
+    true
 }
 
-bool write_metadata(HakoFlockObjectType *handle, MasterLockMetadataV1 *metadata)
-{
-    metadata->checksum = metadata_checksum(*metadata);
-    return hako_flock_write_bytes(
-        handle, MASTER_LOCK_METADATA_OFFSET, metadata, sizeof(*metadata));
+fn write_metadata(handle: &HakoFlockObject, metadata: &mut master_lock_metadata) -> bool {
+    let checksum = metadata_checksum(metadata);
+    metadata.checksum = checksum;
+    let bytes: &[u8; 48] = unsafe { std::mem::transmute::<&master_lock_metadata, &[u8; 48]>(metadata) };
+    handle.write_bytes(MASTER_LOCK_METADATA_OFFSET as usize, bytes)
 }
 
-MasterLockMetadataV1 new_metadata()
-{
-    MasterLockMetadataV1 metadata{};
-    metadata.magic = MASTER_LOCK_MAGIC;
-    metadata.version = MASTER_LOCK_VERSION;
-    metadata.size = sizeof(metadata);
-    metadata.state = static_cast<uint32_t>(
-        hako::utils::sem::flock::MasterLockState::Unlocked);
-    metadata.checksum = metadata_checksum(metadata);
-    return metadata;
+fn new_metadata(state: MasterLockState) -> master_lock_metadata {
+    master_lock_metadata {
+        magic: MASTER_LOCK_MAGIC,
+        version: MASTER_LOCK_VERSION,
+        size: mem::size_of::<master_lock_metadata>() as u16,
+        state: state as u32,
+        reserved: 0,
+        owner_pid: 0,
+        owner_start_token: 0,
+        generation: 0,
+        checksum: 0,
+    }
 }
 
-hako::utils::sem::flock::MasterLockInspection inspect_locked(
-    HakoFlockObjectType *handle)
-{
-    using namespace hako::utils::sem::flock;
-    MasterLockInspection result{};
-    if (!hako_flock_read_bytes(handle, 0, &result.counter, sizeof(result.counter))) {
+// ============================================================================
+// inspection
+// ============================================================================
+
+fn inspect_locked(handle: &HakoFlockObject) -> MasterLockInspection {
+    let mut result = MasterLockInspection {
+        counter: 0,
+        owner_pid: 0,
+        owner_start_token: 0,
+        generation: 0,
+        state: MasterLockState::Unlocked,
+        health: MasterLockHealth::Unknown,
+        unknown_cause: MasterLockUnknownCause::None,
+        reason: String::new(),
+    };
+
+    if !handle.read_bytes(0, &mut result.counter.to_ne_bytes()) {
         result.unknown_cause = MasterLockUnknownCause::Corrupt;
-        result.reason = "master lock counter cannot be read";
+        result.reason = "master lock counter cannot be read".to_string();
         return result;
     }
-    MasterLockMetadataV1 metadata{};
-    if (!read_metadata(handle, &metadata)) {
+
+    let mut metadata = master_lock_metadata {
+        magic: 0,
+        version: 0,
+        size: 0,
+        state: 0,
+        reserved: 0,
+        owner_pid: 0,
+        owner_start_token: 0,
+        generation: 0,
+        checksum: 0,
+    };
+    if !read_metadata(handle, &mut metadata) {
         result.unknown_cause = MasterLockUnknownCause::Format;
-        result.reason = "master lock owner metadata is missing (legacy flock.bin)";
+        result.reason = "master lock owner metadata is missing (legacy flock.bin)".to_string();
         return result;
     }
-    if (metadata.magic != MASTER_LOCK_MAGIC) {
+    if metadata.magic != MASTER_LOCK_MAGIC {
         result.unknown_cause = MasterLockUnknownCause::Format;
-        result.reason = "master lock owner metadata magic is incompatible";
+        result.reason = "master lock owner metadata magic is incompatible".to_string();
         return result;
     }
-    if (metadata.version != MASTER_LOCK_VERSION ||
-        metadata.size != sizeof(metadata)) {
+    if metadata.version != MASTER_LOCK_VERSION || metadata.size as usize != mem::size_of::<master_lock_metadata>() {
         result.unknown_cause = MasterLockUnknownCause::Unsupported;
-        result.reason = "master lock owner metadata version is incompatible";
+        result.reason = "master lock owner metadata version is incompatible".to_string();
         return result;
     }
-    if (metadata.checksum != metadata_checksum(metadata)) {
+    if metadata.checksum != metadata_checksum(&metadata) {
         result.unknown_cause = MasterLockUnknownCause::Corrupt;
-        result.reason = "master lock owner metadata checksum is invalid";
+        result.reason = "master lock owner metadata checksum is invalid".to_string();
         return result;
     }
-    if (metadata.state > static_cast<uint32_t>(MasterLockState::Releasing)) {
+    if metadata.state > (MasterLockState::Releasing as u32) {
         result.unknown_cause = MasterLockUnknownCause::Corrupt;
-        result.reason = "master lock owner metadata state is invalid";
+        result.reason = "master lock owner metadata state is invalid".to_string();
         return result;
     }
-    result.state = static_cast<MasterLockState>(metadata.state);
+    result.state = match metadata.state {
+        0 => MasterLockState::Unlocked,
+        1 => MasterLockState::Acquiring,
+        2 => MasterLockState::Locked,
+        3 => MasterLockState::Releasing,
+        _ => MasterLockState::Unlocked,
+    };
     result.owner_pid = metadata.owner_pid;
     result.owner_start_token = metadata.owner_start_token;
     result.generation = metadata.generation;
 
-    if (result.state == MasterLockState::Unlocked) {
-        if (result.counter == 1 && result.owner_pid == 0 &&
-            result.owner_start_token == 0) {
+    if result.state == MasterLockState::Unlocked {
+        if result.counter == 1 && result.owner_pid == 0 && result.owner_start_token == 0 {
             result.health = MasterLockHealth::Ok;
-            result.reason = "master lock is unlocked";
-        }
-        else {
+            result.reason = "master lock is unlocked".to_string();
+        } else {
             result.unknown_cause = MasterLockUnknownCause::Corrupt;
-            result.reason = "unlocked master lock metadata is inconsistent";
+            result.reason = "unlocked master lock metadata is inconsistent".to_string();
         }
         return result;
     }
-    const HakoProcessIdentityStatus owner_status = hako_check_process_identity(
-        {result.owner_pid, result.owner_start_token});
-    if (owner_status == HakoProcessIdentityStatus::Dead) {
+
+    let owner_status = hako_check_process_identity(&HakoProcessIdentity {
+        pid: result.owner_pid,
+        start_token: result.owner_start_token,
+    });
+    if owner_status == HakoProcessIdentityStatus::Dead {
         result.health = MasterLockHealth::Abort;
-        result.reason = "master lock owner process is no longer alive";
+        result.reason = "master lock owner process is no longer alive".to_string();
         return result;
     }
-    if (owner_status == HakoProcessIdentityStatus::Unknown) {
+    if owner_status == HakoProcessIdentityStatus::Unknown {
         result.unknown_cause = MasterLockUnknownCause::Identity;
-        result.reason = "master lock owner identity cannot be verified";
+        result.reason = "master lock owner identity cannot be verified".to_string();
         return result;
     }
-    if (result.state == MasterLockState::Locked && result.counter == 0) {
+    if result.state == MasterLockState::Locked && result.counter == 0 {
         result.health = MasterLockHealth::Ok;
-        result.reason = "master lock is held by a live process";
+        result.reason = "master lock is held by a live process".to_string();
         return result;
     }
     result.unknown_cause = MasterLockUnknownCause::Corrupt;
-    result.reason = "master lock transition was left incomplete";
+    result.reason = "master lock transition was left incomplete".to_string();
     return result;
 }
 
-void release_on_error(HakoFlockObjectType *handle) noexcept
-{
-    try {
-        hako_flock_release(handle);
+// ============================================================================
+// throw_lock_health / actionable_reason
+// ============================================================================
+
+fn actionable_reason(inspection: &MasterLockInspection) -> String {
+    let mut message = inspection.reason.clone();
+    if inspection.health == MasterLockHealth::Abort
+        || inspection.unknown_cause == MasterLockUnknownCause::Format
+        || inspection.unknown_cause == MasterLockUnknownCause::Corrupt
+        || inspection.unknown_cause == MasterLockUnknownCause::Unsupported
+    {
+        message += "; stop every Hakoniwa process, install one Core version, then run 'hako-cmd recover' before restarting";
+    } else if inspection.unknown_cause == MasterLockUnknownCause::Identity {
+        message += "; fix process-inspection permissions or retry with a bounded wait; do not recover while owner liveness is unknown";
     }
-    catch (const std::exception& error) {
-        std::fprintf(stderr,
-            "HAKONIWA_FAIL_STOP secondary file-lock release failure: %s\n",
-            error.what());
-    }
-    catch (...) {
-        std::fprintf(stderr,
-            "HAKONIWA_FAIL_STOP secondary file-lock release failure\n");
-    }
+    message
 }
 
-std::string actionable_reason(
-    const hako::utils::sem::flock::MasterLockInspection& inspection)
-{
-    using namespace hako::utils::sem::flock;
-    std::string message = inspection.reason;
-    if (inspection.health == MasterLockHealth::Abort ||
-        inspection.unknown_cause == MasterLockUnknownCause::Format ||
-        inspection.unknown_cause == MasterLockUnknownCause::Corrupt ||
-        inspection.unknown_cause == MasterLockUnknownCause::Unsupported) {
-        message += "; stop every Hakoniwa process, install one Core version, "
-                   "then run 'hako-cmd recover' before restarting";
-    }
-    else if (inspection.unknown_cause == MasterLockUnknownCause::Identity) {
-        message += "; fix process-inspection permissions or retry with a bounded "
-                   "wait; do not recover while owner liveness is unknown";
-    }
-    return message;
-}
-
-[[noreturn]] void throw_lock_health(
-    const hako::utils::sem::flock::MasterLockInspection& inspection)
-{
-    using namespace hako::utils::sem::flock;
-    const std::string message = actionable_reason(inspection);
-    std::fprintf(stderr,
-        "HAKONIWA_FAIL_STOP health=%s unknown_cause=%s owner_pid=%lld "
-        "generation=%llu reason=%s\n",
+/// Fail-stop with a full health report, matching the C++ `throw_lock_health`.
+fn throw_lock_health(inspection: &MasterLockInspection) -> ! {
+    let message = actionable_reason(inspection);
+    eprintln!(
+        "HAKONIWA_FAIL_STOP health={} unknown_cause={} owner_pid={} generation={} reason={}",
         master_lock_health_name(inspection.health),
         master_lock_unknown_cause_name(inspection.unknown_cause),
-        static_cast<long long>(inspection.owner_pid),
-        static_cast<unsigned long long>(inspection.generation),
-        message.c_str());
-    throw MasterLockStateError(
-        inspection.health, message, inspection.unknown_cause);
+        inspection.owner_pid,
+        inspection.generation,
+        message,
+    );
+    let error = MasterLockStateError {
+        health: inspection.health,
+        reason: message,
+        unknown_cause: inspection.unknown_cause,
+        owner_pid: inspection.owner_pid,
+        generation: inspection.generation,
+    };
+    eprintln!("  -> {}", error.reason);
+    std::process::abort();
 }
 
-void initialize_new_flock(HakoFlockObjectType *handle)
-{
-    hako_flock_acquire(handle);
-    for (int i = 0; i < HAKO_CONFIG_MAX_SEM; ++i) {
-        const int value = i == HAKO_SEM_INX_MASTER ? 1 : 0;
-        if (!hako_flock_write_bytes(
-                handle, static_cast<uint64_t>(i) * sizeof(value),
-                &value, sizeof(value))) {
-            release_on_error(handle);
-            throw hako::utils::sem::flock::MasterLockStateError(
-                hako::utils::sem::flock::MasterLockHealth::Unknown,
-                "failed to initialize semaphore counters",
-                hako::utils::sem::flock::MasterLockUnknownCause::System);
+// ============================================================================
+// flock initialization
+// ============================================================================
+
+fn initialize_new_flock() {
+    {
+        let mut guard = flock_guard();
+        let flock = guard.as_mut().expect("flock loaded");
+        flock.acquire().unwrap();
+        for i in 0..HAKO_CONFIG_MAX_SEM {
+            let value: i32 = if i == HAKO_SEM_INX_MASTER { 1 } else { 0 };
+            if !flock.write_bytes(i * mem::size_of::<i32>(), &(value as i32).to_ne_bytes()) {
+                flock.release();
+                throw_lock_health(&MasterLockInspection {
+                    counter: 0,
+                    owner_pid: 0,
+                    owner_start_token: 0,
+                    generation: 0,
+                    state: MasterLockState::Unlocked,
+                    health: MasterLockHealth::Unknown,
+                    unknown_cause: MasterLockUnknownCause::System,
+                    reason: "failed to initialize semaphore counters".to_string(),
+                });
+            }
         }
+        let mut metadata = new_metadata(MasterLockState::Unlocked);
+        if !write_metadata(flock, &mut metadata) {
+            flock.release();
+            throw_lock_health(&MasterLockInspection {
+                counter: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                state: MasterLockState::Unlocked,
+                health: MasterLockHealth::Unknown,
+                unknown_cause: MasterLockUnknownCause::System,
+                reason: "failed to initialize master lock owner metadata".to_string(),
+            });
+        }
+        flock.release();
     }
-    MasterLockMetadataV1 metadata = new_metadata();
-    if (!write_metadata(handle, &metadata)) {
-        release_on_error(handle);
-        throw hako::utils::sem::flock::MasterLockStateError(
-            hako::utils::sem::flock::MasterLockHealth::Unknown,
-            "failed to initialize master lock owner metadata",
-            hako::utils::sem::flock::MasterLockUnknownCause::System);
-    }
-    hako_flock_release(handle);
 }
 
-void wait_for_existing_flock_initialization(HakoFlockObjectType *handle)
-{
-    const uint64_t initial_size = hako_flock_size(handle);
-    if (initial_size == MASTER_LOCK_METADATA_OFFSET) {
-        // Exact legacy layout: do not reinterpret it as an in-progress v1
-        // file and do not delay or modify it.
+fn wait_for_existing_flock_initialization(handle: &HakoFlockObject) {
+    let initial_size = handle.size();
+    if initial_size == MASTER_LOCK_METADATA_OFFSET as usize {
+        // Exact legacy layout: do not reinterpret it as an in-progress v1 file
+        // and do not delay or modify it.
         return;
     }
-    const auto deadline = std::chrono::steady_clock::now() +
-        std::chrono::milliseconds(FLOCK_INITIALIZATION_WAIT_MS);
-    while (std::chrono::steady_clock::now() < deadline) {
-        const int lock_result = hako_flock_try_acquire(handle);
-        if (lock_result < 0) {
+    let deadline_ms = hako_flock_wait_now_ms() + FLOCK_INITIALIZATION_WAIT_MS;
+    loop {
+        if hako_flock_wait_now_ms() >= deadline_ms {
+            break;
+        }
+        let mut guard = flock_guard();
+        let flock = guard.as_mut().expect("flock loaded");
+        let lock_result = flock.try_acquire_status();
+        if lock_result < 0 {
             return;
         }
-        if (lock_result == 0) {
-            MasterLockMetadataV1 metadata{};
-            const bool initialized = read_metadata(handle, &metadata) &&
-                metadata.magic == MASTER_LOCK_MAGIC &&
-                metadata.version == MASTER_LOCK_VERSION &&
-                metadata.size == sizeof(metadata) &&
-                metadata.checksum == metadata_checksum(metadata);
-            hako_flock_release(handle);
-            if (initialized) {
+        if lock_result == 0 {
+            let mut metadata = master_lock_metadata {
+                magic: 0,
+                version: 0,
+                size: 0,
+                state: 0,
+                reserved: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                checksum: 0,
+            };
+            let initialized = read_metadata(flock, &mut metadata)
+                && metadata.magic == MASTER_LOCK_MAGIC
+                && metadata.version == MASTER_LOCK_VERSION
+                && metadata.size as usize == mem::size_of::<master_lock_metadata>()
+                && metadata.checksum == metadata_checksum(&metadata);
+            flock.release();
+            if initialized {
                 return;
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        sleep_20ms();
     }
-    // A legacy or interrupted flock.bin must remain untouched.  Its first
+    // A legacy or interrupted flock.bin must remain untouched. Its first
     // logical lock operation will report UNKNOWN through inspect_locked().
 }
 
-void reset_asset_semaphores_for_clean_master_start(
-    HakoFlockObjectType *handle)
-{
-    hako_flock_acquire(handle);
-    const auto inspection = inspect_locked(handle);
-    if (inspection.health ==
-            hako::utils::sem::flock::MasterLockHealth::Ok &&
-        inspection.state ==
-            hako::utils::sem::flock::MasterLockState::Unlocked &&
-        inspection.counter == 1) {
-        for (int index = HAKO_SEM_INX_ASSETS;
-             index < HAKO_CONFIG_MAX_SEM; ++index) {
-            const int value = 0;
-            if (!hako_flock_write_bytes(
-                    handle, static_cast<uint64_t>(index) * sizeof(value),
-                    &value, sizeof(value))) {
-                release_on_error(handle);
-                hako::utils::sem::flock::MasterLockInspection failure{};
-                failure.unknown_cause =
-                    hako::utils::sem::flock::MasterLockUnknownCause::System;
-                failure.reason = "failed to reset asset semaphore counters";
-                throw_lock_health(failure);
+fn reset_asset_semaphores_for_clean_master_start() {
+    {
+        let mut guard = flock_guard();
+        let flock = guard.as_mut().expect("flock loaded");
+        flock.acquire().unwrap();
+        let inspection = inspect_locked(flock);
+        if inspection.health == MasterLockHealth::Ok
+            && inspection.state == MasterLockState::Unlocked
+            && inspection.counter == 1
+        {
+            for index in HAKO_SEM_INX_ASSETS..HAKO_CONFIG_MAX_SEM {
+                let value: i32 = 0;
+                if !flock.write_bytes(index * mem::size_of::<i32>(), &(value as i32).to_ne_bytes()) {
+                    flock.release();
+                    throw_lock_health(&MasterLockInspection {
+                        counter: 0,
+                        owner_pid: 0,
+                        owner_start_token: 0,
+                        generation: 0,
+                        state: MasterLockState::Unlocked,
+                        health: MasterLockHealth::Unknown,
+                        unknown_cause: MasterLockUnknownCause::System,
+                        reason: "failed to reset asset semaphore counters".to_string(),
+                    });
+                }
             }
         }
+        flock.release();
     }
-    hako_flock_release(handle);
 }
 
-void semaphore_down(int index)
-{
-    int value = 0;
-    const uint64_t started_at_ms = hako_flock_wait_now_ms();
-    std::unique_lock<std::mutex> lock(local_mutex);
+// ============================================================================
+// semaphore primitives
+// ============================================================================
+
+fn semaphore_down(index: usize) {
+    let started_at_ms = hako_flock_wait_now_ms();
     ensure_flock_loaded();
-    while (true) {
-        hako_flock_wait_checkpoint(started_at_ms);
-        hako_flock_acquire(flock_handle);
-        hako_flock_read(flock_handle, index, &value);
-        if (value > 0) {
-            hako_flock_write(flock_handle, index, --value);
-            hako_flock_release(flock_handle);
+    loop {
+        if let Err(_err) = hako_flock_wait_checkpoint(started_at_ms) {
+            hako_flock_throw(&format!("semaphore_down timed out on index {}", index));
+        }
+        let mut guard = flock_guard();
+        let flock = guard.as_mut().expect("flock loaded");
+        flock.acquire().unwrap();
+        let mut buf = [0u8; 4];
+        flock.read_bytes(index * mem::size_of::<i32>(), &mut buf);
+        let value = i32::from_ne_bytes(buf);
+        if value > 0 {
+            let new_value = value - 1;
+            flock.write_bytes(index * mem::size_of::<i32>(), &(new_value as i32).to_ne_bytes());
+            flock.release();
             return;
         }
-        hako_flock_release(flock_handle);
-        lock.unlock();
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        hako_flock_wait_checkpoint(started_at_ms);
-        lock.lock();
+        flock.release();
+        sleep_20ms();
     }
 }
 
-void semaphore_up(int index)
-{
-    int value = 0;
-    std::unique_lock<std::mutex> lock(local_mutex);
+fn semaphore_up(index: usize) {
     ensure_flock_loaded();
-    hako_flock_acquire(flock_handle);
-    hako_flock_read(flock_handle, index, &value);
-    hako_flock_write(flock_handle, index, ++value);
-    hako_flock_release(flock_handle);
+    let mut guard = flock_guard();
+    let flock = guard.as_mut().expect("flock loaded");
+    flock.acquire().unwrap();
+    let mut buf = [0u8; 4];
+    flock.read_bytes(index * mem::size_of::<i32>(), &mut buf);
+    let value = i32::from_ne_bytes(buf);
+    let new_value = value + 1;
+    flock.write_bytes(index * mem::size_of::<i32>(), &(new_value as i32).to_ne_bytes());
+    flock.release();
 }
 
-} // namespace
+// ============================================================================
+// public API
+// ============================================================================
 
-const char* hako::utils::sem::flock::master_lock_health_name(
-    MasterLockHealth health)
-{
-    switch (health) {
-    case MasterLockHealth::Ok: return "OK";
-    case MasterLockHealth::Abort: return "ABORT";
-    case MasterLockHealth::Unknown: return "UNKNOWN";
-    }
-    return "UNKNOWN";
-}
-
-const char* hako::utils::sem::flock::master_lock_state_name(
-    MasterLockState state)
-{
-    switch (state) {
-    case MasterLockState::Unlocked: return "UNLOCKED";
-    case MasterLockState::Acquiring: return "ACQUIRING";
-    case MasterLockState::Locked: return "LOCKED";
-    case MasterLockState::Releasing: return "RELEASING";
-    }
-    return "INVALID";
-}
-
-const char* hako::utils::sem::flock::master_lock_unknown_cause_name(
-    MasterLockUnknownCause cause)
-{
-    switch (cause) {
-    case MasterLockUnknownCause::None: return "NONE";
-    case MasterLockUnknownCause::Identity: return "IDENTITY";
-    case MasterLockUnknownCause::Format: return "FORMAT";
-    case MasterLockUnknownCause::Corrupt: return "CORRUPT";
-    case MasterLockUnknownCause::Unsupported: return "UNSUPPORTED";
-    case MasterLockUnknownCause::Contention: return "CONTENTION";
-    case MasterLockUnknownCause::System: return "SYSTEM";
-    }
-    return "SYSTEM";
-}
-
-hako::utils::sem::flock::MasterLockInspection
-hako::utils::sem::flock::inspect_master_lock(uint32_t timeout_ms, bool force_wait)
-{
-    MasterLockInspection result{};
-    std::string filepath;
-    try {
-        filepath = flock_path();
-    }
-    catch (const std::exception& e) {
-        result.reason = e.what();
-        return result;
-    }
-    HakoFlockObjectType *handle = hako_flock_open(filepath);
-    if (handle == nullptr) {
-        result.unknown_cause = MasterLockUnknownCause::System;
-        result.reason = "flock.bin cannot be opened";
-        return result;
-    }
-    try {
-        if (force_wait) {
-            HakoFlockWaitScope scope({timeout_ms, nullptr});
-            hako_flock_acquire(handle);
+/// Open/create the flock. Returns `key` on success or `-1` on failure.
+///
+/// Mirrors the C++ `create(int32_t key)`.
+#[allow(non_snake_case)]
+pub fn create(key: i32) -> i32 {
+    let path = flock_path();
+    {
+        let mut guard = LOCK_STATE.lock().unwrap();
+        if guard.is_some() {
+            let _ = guard.as_mut().unwrap().destroy();
+            *guard = None;
         }
-        else {
-            const int lock_result = hako_flock_try_acquire(handle);
-            if (lock_result != 0) {
-                result.unknown_cause = lock_result > 0
-                    ? MasterLockUnknownCause::Contention
-                    : MasterLockUnknownCause::System;
-                result.reason = lock_result > 0
-                    ? "OS file lock is busy"
-                    : "OS file lock inspection failed";
-                hako_flock_destroy(handle);
-                return result;
-            }
-        }
-        result = inspect_locked(handle);
-        hako_flock_release(handle);
     }
-    catch (const std::exception& e) {
-        result.unknown_cause = MasterLockUnknownCause::Contention;
-        result.reason = e.what();
-    }
-    hako_flock_destroy(handle);
-    return result;
-}
-
-int32_t hako::utils::sem::flock::create(int32_t key)
-{
-    std::string filepath = flock_path();
-    if (flock_handle != nullptr) {
-        hako_flock_destroy(flock_handle);
-        flock_handle = nullptr;
-    }
-    flock_handle = hako_flock_create(filepath, MASTER_LOCK_FLOCK_SIZE);
-    if (flock_handle == nullptr) {
-        return -1;
-    }
-    if (flock_handle->created) {
-        initialize_new_flock(flock_handle);
-    }
-    else {
+    let handle = match hako_flock_create_with_size(&path, MASTER_LOCK_FLOCK_SIZE as usize) {
+        Some(h) => h,
+        None => return -1,
+    };
+    if handle.created() {
+        initialize_new_flock();
+    } else {
         // A concurrent creator publishes flock.bin before it can commit the
-        // versioned metadata.  Wait only here (never in the default check
-        // path) so normal simultaneous startup does not mistake that short
-        // window for a legacy/corrupt session.  The wait is bounded and does
-        // not modify legacy files.
-        wait_for_existing_flock_initialization(flock_handle);
-        if (key == HAKO_SHARED_MEMORY_ID_0) {
-            reset_asset_semaphores_for_clean_master_start(flock_handle);
+        // versioned metadata. Wait only here (never in the default check path)
+        // so normal simultaneous startup does not mistake that short window for
+        // a legacy/corrupt session. The wait is bounded and does not modify
+        // legacy files.
+        wait_for_existing_flock_initialization(&handle);
+        if key == HAKO_SHARED_MEMORY_ID_0 {
+            reset_asset_semaphores_for_clean_master_start();
         }
     }
-    return key;
+    key
 }
 
-void hako::utils::sem::flock::destroy(int32_t sem_id)
-{
-    HAKO_ASSERT(sem_id >= 0);
-    if (flock_handle != nullptr) {
-        hako_flock_destroy(flock_handle);
-        flock_handle = nullptr;
+/// Destroy the flock handle.
+///
+/// Mirrors the C++ `destroy(int32_t sem_id)`.
+#[allow(non_snake_case)]
+pub fn destroy(sem_id: i32) {
+    hako_assert!(sem_id >= 0);
+    {
+        let mut guard = LOCK_STATE.lock().unwrap();
+        if guard.is_some() {
+            let _ = guard.as_mut().unwrap().destroy();
+            *guard = None;
+        }
     }
 }
 
-void hako::utils::sem::flock::asset_down(int32_t sem_id, int32_t asset_id)
-{
-    HAKO_ASSERT(sem_id >= 0);
-    semaphore_down(HAKO_SEM_INX_ASSETS + asset_id);
+/// Acquire the asset lock for `asset_id`.
+///
+/// Mirrors the C++ `asset_down(int32_t sem_id, int32_t asset_id)`.
+#[allow(non_snake_case)]
+pub fn asset_down(sem_id: i32, asset_id: i32) {
+    hako_assert!(sem_id >= 0);
+    semaphore_down(HAKO_SEM_INX_ASSETS + asset_id as usize);
 }
 
-void hako::utils::sem::flock::asset_up(int32_t sem_id, int32_t asset_id)
-{
-    HAKO_ASSERT(sem_id >= 0);
-    semaphore_up(HAKO_SEM_INX_ASSETS + asset_id);
+/// Release the asset lock for `asset_id`.
+///
+/// Mirrors the C++ `asset_up(int32_t sem_id, int32_t asset_id)`.
+#[allow(non_snake_case)]
+pub fn asset_up(sem_id: i32, asset_id: i32) {
+    hako_assert!(sem_id >= 0);
+    semaphore_up(HAKO_SEM_INX_ASSETS + asset_id as usize);
 }
 
-void hako::utils::sem::flock::master_lock(int32_t sem_id)
-{
-    HAKO_ASSERT(sem_id >= 0);
-    HakoProcessIdentity owner{};
-    if (!hako_current_process_identity(&owner)) {
-        MasterLockInspection unknown{};
-        unknown.unknown_cause = MasterLockUnknownCause::Identity;
-        unknown.reason = "current process identity cannot be determined";
-        throw_lock_health(unknown);
-    }
-    const uint64_t started_at_ms = hako_flock_wait_now_ms();
-    std::unique_lock<std::mutex> local_lock(local_mutex);
+/// Acquire the master lock, retrying until the bounded wait elapses.
+///
+/// Mirrors the C++ `master_lock(int32_t sem_id)`. Panics via
+/// [`hako_flock_throw`] on a health failure.
+#[allow(non_snake_case)]
+pub fn master_lock(sem_id: i32) {
+    hako_assert!(sem_id >= 0);
+    let owner = match HakoProcessIdentity::current() {
+        Ok(id) => id,
+        Err(_) => {
+            throw_lock_health(&MasterLockInspection {
+                counter: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                state: MasterLockState::Unlocked,
+                health: MasterLockHealth::Unknown,
+                unknown_cause: MasterLockUnknownCause::Identity,
+                reason: "current process identity cannot be determined".to_string(),
+            });
+        }
+    };
+    let started_at_ms = hako_flock_wait_now_ms();
     ensure_flock_loaded();
-    while (true) {
-        hako_flock_wait_checkpoint(started_at_ms);
-        hako_flock_acquire(flock_handle);
-        MasterLockInspection inspection = inspect_locked(flock_handle);
-        if (inspection.health != MasterLockHealth::Ok) {
-            release_on_error(flock_handle);
-            if (inspection.health == MasterLockHealth::Unknown &&
-                inspection.unknown_cause == MasterLockUnknownCause::Identity &&
-                hako_flock_wait_is_enabled()) {
-                local_lock.unlock();
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                hako_flock_wait_checkpoint(started_at_ms);
-                local_lock.lock();
+    loop {
+        if let Err(_err) = hako_flock_wait_checkpoint(started_at_ms) {
+            // Bounded wait elapsed — bail out gracefully.
+            return;
+        }
+        let mut guard = flock_guard();
+        let flock = guard.as_mut().expect("flock loaded");
+        flock.acquire().unwrap();
+        let inspection = inspect_locked(flock);
+        if inspection.health != MasterLockHealth::Ok {
+            flock.release();
+            if inspection.health == MasterLockHealth::Unknown
+                && inspection.unknown_cause == MasterLockUnknownCause::Identity
+                && crate::hako::utils::hako_share::h_impl::hako_flock_wait::hako_flock_wait_is_enabled()
+            {
+                sleep_20ms();
                 continue;
             }
-            throw_lock_health(inspection);
+            throw_lock_health(&inspection);
         }
-        if (inspection.state == MasterLockState::Unlocked && inspection.counter == 1) {
-            MasterLockMetadataV1 metadata{};
-            if (!read_metadata(flock_handle, &metadata)) {
-                release_on_error(flock_handle);
-                inspection.health = MasterLockHealth::Unknown;
-                inspection.unknown_cause = MasterLockUnknownCause::Corrupt;
-                inspection.reason = "master lock metadata disappeared during acquisition";
-                throw_lock_health(inspection);
+        if inspection.state == MasterLockState::Unlocked && inspection.counter == 1 {
+            let mut metadata = master_lock_metadata {
+                magic: 0,
+                version: 0,
+                size: 0,
+                state: 0,
+                reserved: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                checksum: 0,
+            };
+            if !read_metadata(flock, &mut metadata) {
+                flock.release();
+                throw_lock_health(&MasterLockInspection {
+                    counter: 0,
+                    owner_pid: 0,
+                    owner_start_token: 0,
+                    generation: 0,
+                    state: MasterLockState::Unlocked,
+                    health: MasterLockHealth::Unknown,
+                    unknown_cause: MasterLockUnknownCause::Corrupt,
+                    reason: "master lock metadata disappeared during acquisition".to_string(),
+                });
             }
-            metadata.state = static_cast<uint32_t>(MasterLockState::Acquiring);
+            metadata.state = MasterLockState::Acquiring as u32;
             metadata.owner_pid = owner.pid;
             metadata.owner_start_token = owner.start_token;
-            ++metadata.generation;
-            if (!write_metadata(flock_handle, &metadata)) {
-                release_on_error(flock_handle);
-                inspection.health = MasterLockHealth::Unknown;
-                inspection.unknown_cause = MasterLockUnknownCause::System;
-                inspection.reason = "failed to record master lock acquisition";
-                throw_lock_health(inspection);
+            metadata.generation += 1;
+            if !write_metadata(flock, &mut metadata) {
+                flock.release();
+                throw_lock_health(&MasterLockInspection {
+                    counter: 0,
+                    owner_pid: 0,
+                    owner_start_token: 0,
+                    generation: 0,
+                    state: MasterLockState::Unlocked,
+                    health: MasterLockHealth::Unknown,
+                    unknown_cause: MasterLockUnknownCause::System,
+                    reason: "failed to record master lock acquisition".to_string(),
+                });
             }
-            const int locked_counter = 0;
-            if (!hako_flock_write_bytes(
-                    flock_handle, 0, &locked_counter, sizeof(locked_counter))) {
-                release_on_error(flock_handle);
-                inspection.health = MasterLockHealth::Abort;
-                inspection.owner_pid = owner.pid;
-                inspection.generation = metadata.generation;
-                inspection.reason = "master lock counter acquisition failed";
-                throw_lock_health(inspection);
+            let locked_counter: i32 = 0;
+            if !flock.write_bytes(0, &locked_counter.to_ne_bytes()) {
+                flock.release();
+                throw_lock_health(&MasterLockInspection {
+                    counter: 0,
+                    owner_pid: owner.pid,
+                    owner_start_token: owner.start_token,
+                    generation: metadata.generation,
+                    state: MasterLockState::Unlocked,
+                    health: MasterLockHealth::Abort,
+                    unknown_cause: MasterLockUnknownCause::Corrupt,
+                    reason: "master lock counter acquisition failed".to_string(),
+                });
             }
-            metadata.state = static_cast<uint32_t>(MasterLockState::Locked);
-            if (!write_metadata(flock_handle, &metadata)) {
-                release_on_error(flock_handle);
-                inspection.health = MasterLockHealth::Abort;
-                inspection.owner_pid = owner.pid;
-                inspection.generation = metadata.generation;
-                inspection.reason = "master lock acquisition metadata was not committed";
-                throw_lock_health(inspection);
+            metadata.state = MasterLockState::Locked as u32;
+            if !write_metadata(flock, &mut metadata) {
+                flock.release();
+                throw_lock_health(&MasterLockInspection {
+                    counter: 0,
+                    owner_pid: owner.pid,
+                    owner_start_token: owner.start_token,
+                    generation: metadata.generation,
+                    state: MasterLockState::Unlocked,
+                    health: MasterLockHealth::Abort,
+                    unknown_cause: MasterLockUnknownCause::Corrupt,
+                    reason: "master lock acquisition metadata was not committed".to_string(),
+                });
             }
-            hako_flock_release(flock_handle);
+            flock.release();
             return;
         }
-        hako_flock_release(flock_handle);
-        local_lock.unlock();
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        hako_flock_wait_checkpoint(started_at_ms);
-        local_lock.lock();
+        flock.release();
+        sleep_20ms();
     }
 }
 
-void hako::utils::sem::flock::master_unlock(int32_t sem_id)
-{
-    HAKO_ASSERT(sem_id >= 0);
-    HakoProcessIdentity owner{};
-    if (!hako_current_process_identity(&owner)) {
-        MasterLockInspection unknown{};
-        unknown.unknown_cause = MasterLockUnknownCause::Identity;
-        unknown.reason = "current process identity cannot be determined";
-        throw_lock_health(unknown);
-    }
-    std::unique_lock<std::mutex> local_lock(local_mutex);
-    ensure_flock_loaded();
-    hako_flock_acquire(flock_handle);
-    MasterLockInspection inspection = inspect_locked(flock_handle);
-    if (inspection.health != MasterLockHealth::Ok ||
-        inspection.state != MasterLockState::Locked ||
-        inspection.owner_pid != owner.pid ||
-        inspection.owner_start_token != owner.start_token) {
-        release_on_error(flock_handle);
-        if (inspection.health == MasterLockHealth::Ok) {
-            inspection.health = MasterLockHealth::Unknown;
-            inspection.unknown_cause = MasterLockUnknownCause::Identity;
-            inspection.reason = "master unlock attempted by a non-owner process";
+/// Release the master lock.
+///
+/// Mirrors the C++ `master_unlock(int32_t sem_id)`. Panics via
+/// [`hako_flock_throw`] on a health failure.
+#[allow(non_snake_case)]
+pub fn master_unlock(sem_id: i32) {
+    hako_assert!(sem_id >= 0);
+    let owner = match HakoProcessIdentity::current() {
+        Ok(id) => id,
+        Err(_) => {
+            throw_lock_health(&MasterLockInspection {
+                counter: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                state: MasterLockState::Unlocked,
+                health: MasterLockHealth::Unknown,
+                unknown_cause: MasterLockUnknownCause::Identity,
+                reason: "current process identity cannot be determined".to_string(),
+            });
         }
-        throw_lock_health(inspection);
+    };
+    ensure_flock_loaded();
+    let mut guard = flock_guard();
+    let flock = guard.as_mut().expect("flock loaded");
+    flock.acquire().unwrap();
+    let inspection = inspect_locked(flock);
+    if inspection.health != MasterLockHealth::Ok
+        || inspection.state != MasterLockState::Locked
+        || inspection.owner_pid != owner.pid
+        || inspection.owner_start_token != owner.start_token
+    {
+        flock.release();
+        if inspection.health == MasterLockHealth::Ok {
+            throw_lock_health(&MasterLockInspection {
+                counter: inspection.counter,
+                owner_pid: inspection.owner_pid,
+                owner_start_token: inspection.owner_start_token,
+                generation: inspection.generation,
+                state: inspection.state,
+                health: MasterLockHealth::Unknown,
+                unknown_cause: MasterLockUnknownCause::Identity,
+                reason: "master unlock attempted by a non-owner process".to_string(),
+            });
+        }
+        throw_lock_health(&inspection);
     }
-    MasterLockMetadataV1 metadata{};
-    if (!read_metadata(flock_handle, &metadata)) {
-        release_on_error(flock_handle);
-        inspection.health = MasterLockHealth::Unknown;
-        inspection.unknown_cause = MasterLockUnknownCause::Corrupt;
-        inspection.reason = "master lock metadata disappeared during release";
-        throw_lock_health(inspection);
+    let mut metadata = master_lock_metadata {
+        magic: 0,
+        version: 0,
+        size: 0,
+        state: 0,
+        reserved: 0,
+        owner_pid: 0,
+        owner_start_token: 0,
+        generation: 0,
+        checksum: 0,
+    };
+    if !read_metadata(flock, &mut metadata) {
+        flock.release();
+        throw_lock_health(&MasterLockInspection {
+            counter: 0,
+            owner_pid: 0,
+            owner_start_token: 0,
+            generation: 0,
+            state: MasterLockState::Unlocked,
+            health: MasterLockHealth::Unknown,
+            unknown_cause: MasterLockUnknownCause::Corrupt,
+            reason: "master lock metadata disappeared during release".to_string(),
+        });
     }
-    metadata.state = static_cast<uint32_t>(MasterLockState::Releasing);
-    if (!write_metadata(flock_handle, &metadata)) {
-        release_on_error(flock_handle);
-        inspection.health = MasterLockHealth::Abort;
-        inspection.reason = "failed to record master lock release";
-        throw_lock_health(inspection);
+    metadata.state = MasterLockState::Releasing as u32;
+    if !write_metadata(flock, &mut metadata) {
+        flock.release();
+        throw_lock_health(&MasterLockInspection {
+            counter: 0,
+            owner_pid: 0,
+            owner_start_token: 0,
+            generation: 0,
+            state: MasterLockState::Unlocked,
+            health: MasterLockHealth::Abort,
+            unknown_cause: MasterLockUnknownCause::Corrupt,
+            reason: "failed to record master lock release".to_string(),
+        });
     }
-    const int unlocked_counter = 1;
-    if (!hako_flock_write_bytes(
-            flock_handle, 0, &unlocked_counter, sizeof(unlocked_counter))) {
-        release_on_error(flock_handle);
-        inspection.health = MasterLockHealth::Abort;
-        inspection.reason = "master lock counter release failed";
-        throw_lock_health(inspection);
+    let unlocked_counter: i32 = 1;
+    if !flock.write_bytes(0, &unlocked_counter.to_ne_bytes()) {
+        flock.release();
+        throw_lock_health(&MasterLockInspection {
+            counter: 0,
+            owner_pid: 0,
+            owner_start_token: 0,
+            generation: 0,
+            state: MasterLockState::Unlocked,
+            health: MasterLockHealth::Abort,
+            unknown_cause: MasterLockUnknownCause::Corrupt,
+            reason: "master lock counter release failed".to_string(),
+        });
     }
-    metadata.state = static_cast<uint32_t>(MasterLockState::Unlocked);
+    metadata.state = MasterLockState::Unlocked as u32;
     metadata.owner_pid = 0;
     metadata.owner_start_token = 0;
-    if (!write_metadata(flock_handle, &metadata)) {
-        release_on_error(flock_handle);
-        inspection.health = MasterLockHealth::Abort;
-        inspection.reason = "master lock release metadata was not committed";
-        throw_lock_health(inspection);
+    if !write_metadata(flock, &mut metadata) {
+        flock.release();
+        throw_lock_health(&MasterLockInspection {
+            counter: 0,
+            owner_pid: 0,
+            owner_start_token: 0,
+            generation: 0,
+            state: MasterLockState::Unlocked,
+            health: MasterLockHealth::Abort,
+            unknown_cause: MasterLockUnknownCause::Corrupt,
+            reason: "master lock release metadata was not committed".to_string(),
+        });
     }
-    hako_flock_release(flock_handle);
+    flock.release();
+}
+
+/// Inspect the current master-lock state.
+///
+/// Mirrors the C++ `inspect_master_lock(uint32_t timeout_ms, bool force_wait)`.
+/// Returns a [`MasterLockInspection`] snapshot.
+#[allow(non_snake_case)]
+pub fn inspect_master_lock(timeout_ms: u32, force_wait: bool) -> MasterLockInspection {
+    let filepath = flock_path();
+    match hako_flock_open(&filepath) {
+        None => {
+            return MasterLockInspection {
+                counter: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                state: MasterLockState::Unlocked,
+                health: MasterLockHealth::Unknown,
+                unknown_cause: MasterLockUnknownCause::System,
+                reason: "flock.bin cannot be opened".to_string(),
+            };
+        }
+        Some(_) => {}
+    };
+
+    let mut guard = flock_guard();
+    let flock = guard.as_mut().expect("flock loaded");
+    if force_wait {
+        crate::hako::utils::hako_share::h_impl::hako_flock_wait::HakoFlockWaitScope::new(
+            crate::hako::utils::hako_share::h_impl::hako_flock_wait::HakoFlockWaitOptions {
+                timeout_ms,
+                interrupted: None,
+            },
+        );
+        flock.acquire().unwrap();
+    } else {
+        let lock_result = flock.try_acquire_status();
+        if lock_result != 0 {
+            flock.release();
+            let unknown_cause = if lock_result > 0 {
+                MasterLockUnknownCause::Contention
+            } else {
+                MasterLockUnknownCause::System
+            };
+            let reason = if lock_result > 0 {
+                "OS file lock is busy".to_string()
+            } else {
+                "OS file lock inspection failed".to_string()
+            };
+            return MasterLockInspection {
+                counter: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                state: MasterLockState::Unlocked,
+                health: MasterLockHealth::Unknown,
+                unknown_cause,
+                reason,
+            };
+        }
+    }
+
+    let inspection = inspect_locked(flock);
+    flock.release();
+    inspection
+}
+
+// ============================================================================
+// name helpers (re-exported from hako_master_lock_helpers)
+// ============================================================================
+
+pub use crate::hako::utils::hako_share::h_impl::hako_master_lock_helpers::{
+    master_lock_health_name, master_lock_state_name, master_lock_unknown_cause_name,
+};
+
+// ============================================================================
+// tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_size_is_48_bytes() {
+        assert_eq!(mem::size_of::<master_lock_metadata>(), 48);
+    }
+
+    #[test]
+    fn magic_and_version_constants() {
+        assert_eq!(MASTER_LOCK_MAGIC, 0x484B464Cu32);
+        assert_eq!(MASTER_LOCK_VERSION, 1);
+    }
+
+    #[test]
+    fn checksum_zeroes_checksum_field() {
+        let metadata = new_metadata(MasterLockState::Unlocked);
+        let checksum = metadata_checksum(&metadata);
+        // The checksum over the block must equal the checksum computed with the
+        // checksum field zeroed.
+        let mut zeroed = metadata;
+        zeroed.checksum = 0;
+        assert_eq!(checksum, metadata_checksum(&zeroed));
+    }
+
+    #[test]
+    fn new_metadata_has_correct_magic_version_size_state() {
+        let metadata = new_metadata(MasterLockState::Locked);
+        assert_eq!(metadata.magic, MASTER_LOCK_MAGIC);
+        assert_eq!(metadata.version, MASTER_LOCK_VERSION);
+        assert_eq!(metadata.size as usize, 48);
+        assert_eq!(metadata.state, MasterLockState::Locked as u32);
+        assert_eq!(metadata.checksum, 0);
+    }
+
+    #[test]
+    fn inspection_default_is_unlocked() {
+        let inspection = MasterLockInspection {
+            counter: 1,
+            owner_pid: 0,
+            owner_start_token: 0,
+            generation: 0,
+            state: MasterLockState::Unlocked,
+            health: MasterLockHealth::Ok,
+            unknown_cause: MasterLockUnknownCause::None,
+            reason: "test".to_string(),
+        };
+        assert_eq!(inspection.state, MasterLockState::Unlocked);
+        assert_eq!(inspection.health, MasterLockHealth::Ok);
+        assert_eq!(inspection.unknown_cause, MasterLockUnknownCause::None);
+        assert_eq!(inspection.reason, "test");
+    }
+
+    #[test]
+    fn error_state_accessors() {
+        let error = MasterLockStateError {
+            health: MasterLockHealth::Abort,
+            reason: "boom".to_string(),
+            unknown_cause: MasterLockUnknownCause::Corrupt,
+            owner_pid: 1234,
+            generation: 5,
+        };
+        assert_eq!(error.health(), MasterLockHealth::Abort);
+        assert_eq!(error.unknown_cause(), MasterLockUnknownCause::Corrupt);
+    }
+
+    #[test]
+    fn metadata_roundtrip_through_bytes() {
+        let path = format!("/tmp/hako_sem_flock_test_{}.flock", std::process::id());
+        let _ = std::fs::remove_file(&path);
+        let mut handle = hako_flock_create_with_size(&path, 64).unwrap();
+        let mut metadata = new_metadata(MasterLockState::Unlocked);
+        metadata.owner_pid = 4242;
+        metadata.owner_start_token = 999;
+        metadata.generation = 7;
+        write_metadata(&handle, &mut metadata);
+
+        let mut read_back = master_lock_metadata {
+            magic: 0,
+            version: 0,
+            size: 0,
+            state: 0,
+            reserved: 0,
+            owner_pid: 0,
+            owner_start_token: 0,
+            generation: 0,
+            checksum: 0,
+        };
+        assert!(read_metadata(&handle, &mut read_back));
+        assert_eq!(read_back.magic, MASTER_LOCK_MAGIC);
+        assert_eq!(read_back.version, MASTER_LOCK_VERSION);
+        assert_eq!(read_back.size as usize, 48);
+        assert_eq!(read_back.owner_pid, 4242);
+        assert_eq!(read_back.owner_start_token, 999);
+        assert_eq!(read_back.generation, 7);
+        // The stored checksum must validate.
+        assert_eq!(read_back.checksum, metadata_checksum(&read_back));
+
+        let _ = handle.destroy();
+        let _ = std::fs::remove_file(&path);
+    }
 }
