@@ -21,3 +21,8 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.8"
+
+[features]
+default = []
+# Enables the optional extension hooks (`hako_extension` traits).
+extension = []

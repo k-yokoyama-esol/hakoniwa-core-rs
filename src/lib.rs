@@ -3,6 +3,7 @@
 //! This crate provides the core functionality for hakoniwa simulation hub.
 //! It manages shared memory for master/asset communication and PDU data exchange.
 
+pub mod api;
 pub mod types;
 pub mod config;
 pub mod data;
