@@ -8,4 +8,6 @@ pub mod hako_flock;
 pub mod hako_flock_wait;
 pub mod hako_process_identity;
 pub mod hako_master_lock_helpers;
+pub mod hako_mmap;
 pub mod hako_sem_flock;
+pub mod hako_shared_memory_mmap;
