@@ -411,7 +411,16 @@ impl Default for SharedMemoryMmap {
 mod tests {
     use super::*;
 
-    const TEST_KEY: i32 = 0x0100;
+    // The mmap backend persists regions to `./mmap-0x{key}.bin`. Giving every
+    // test its own `key` keeps the backing files independent so tests can run
+    // in parallel without clobbering each other's header/state (e.g. the zero-
+    // size test truncating the file the other tests read from).
+    const KEY_ROUNDTRIP: i32 = 0x0100;
+    const KEY_ZERO_SIZE: i32 = 0x0101;
+    const KEY_LOAD_AFTER_CREATE: i32 = 0x0102;
+    const KEY_WRONG_SIZE: i32 = 0x0103;
+    const KEY_ZERO_SIZE_NOOP: i32 = 0x0104;
+    const KEY_LOCK_UNKNOWN: i32 = 0x0105;
     const TEST_SIZE: usize = 1024;
 
     /// Point the config loader at the workspace `cpp_core_config.json` for the
@@ -430,44 +439,44 @@ mod tests {
     #[test]
     fn create_then_destroy_roundtrip() {
         let mut shm = SharedMemoryMmap::new();
-        assert!(shm.create_memory(TEST_KEY, TEST_SIZE).is_ok());
-        assert_eq!(shm.get_semid(TEST_KEY), TEST_KEY);
+        assert!(shm.create_memory(KEY_ROUNDTRIP, TEST_SIZE).is_ok());
+        assert_eq!(shm.get_semid(KEY_ROUNDTRIP), KEY_ROUNDTRIP);
         // Header must have been seeded.
-        let info = &shm.shared_memory_map[&TEST_KEY];
+        let info = &shm.shared_memory_map[&KEY_ROUNDTRIP];
         assert_eq!(unsafe { (*info.addr).magic }, HAKO_SHM_MAGIC);
         assert_eq!(unsafe { (*info.addr).version }, HAKO_SHM_LAYOUT_VERSION);
         assert_eq!(unsafe { (*info.addr).data_size }, TEST_SIZE as u64);
-        shm.destroy_memory(TEST_KEY);
-        assert_eq!(shm.get_semid(TEST_KEY), -1);
-        assert!(shm.shared_memory_map.get(&TEST_KEY).is_none());
+        shm.destroy_memory(KEY_ROUNDTRIP);
+        assert_eq!(shm.get_semid(KEY_ROUNDTRIP), -1);
+        assert!(shm.shared_memory_map.get(&KEY_ROUNDTRIP).is_none());
     }
 
     #[test]
     fn create_zero_size_allocates_only_header() {
         let mut shm = SharedMemoryMmap::new();
-        assert!(shm.create_memory(TEST_KEY, 0).is_ok());
-        let info = &shm.shared_memory_map[&TEST_KEY];
+        assert!(shm.create_memory(KEY_ZERO_SIZE, 0).is_ok());
+        let info = &shm.shared_memory_map[&KEY_ZERO_SIZE];
         assert_eq!(unsafe { (*info.addr).data_size }, 0);
-        shm.destroy_memory(TEST_KEY);
+        shm.destroy_memory(KEY_ZERO_SIZE);
     }
 
     #[test]
     fn load_after_create_matches_data_size() {
         let mut shm = SharedMemoryMmap::new();
-        assert!(shm.create_memory(TEST_KEY, TEST_SIZE).is_ok());
-        let payload = shm.load_memory(TEST_KEY, TEST_SIZE).expect("payload");
+        assert!(shm.create_memory(KEY_LOAD_AFTER_CREATE, TEST_SIZE).is_ok());
+        let payload = shm.load_memory(KEY_LOAD_AFTER_CREATE, TEST_SIZE).expect("payload");
         assert!(!payload.is_null());
         // Header is 24 bytes before the payload.
         let metap = unsafe { (payload as *mut u8).sub(24) as *mut SharedMemoryMetaDataType };
         assert_eq!(unsafe { (*metap).data_size }, TEST_SIZE as u64);
-        shm.destroy_memory(TEST_KEY);
+        shm.destroy_memory(KEY_LOAD_AFTER_CREATE);
     }
 
     #[test]
     fn load_with_wrong_size_fails() {
         log_dbg("DEBUG test start");
         let mut shm = SharedMemoryMmap::new();
-        let path = shm.core_filepath(TEST_KEY);
+        let path = shm.core_filepath(KEY_WRONG_SIZE);
         log_dbg(format!("DEBUG core_filepath={}", path));
         std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap())
             .expect("config dir must exist");
@@ -500,28 +509,28 @@ mod tests {
         // Request a different size than the stored one.
         log_dbg("DEBUG calling load_memory_shmid");
         let err = shm
-            .load_memory_shmid(TEST_KEY, -1, TEST_SIZE + 8)
+            .load_memory_shmid(KEY_WRONG_SIZE, -1, TEST_SIZE + 8)
             .unwrap_err();
         match err {
             SharedMemoryError::SizeMismatch { .. } => {}
             other => panic!("expected SizeMismatch, got {:?}", other),
         }
-        assert!(shm.shared_memory_map.get(&TEST_KEY).is_none());
+        assert!(shm.shared_memory_map.get(&KEY_WRONG_SIZE).is_none());
     }
 
     #[test]
     fn load_zero_size_is_noop() {
         let mut shm = SharedMemoryMmap::new();
-        assert!(shm.create_memory(TEST_KEY, TEST_SIZE).is_ok());
-        assert!(shm.load_memory(TEST_KEY, 0).is_err());
-        assert!(shm.shared_memory_map.get(&TEST_KEY).is_some());
-        shm.destroy_memory(TEST_KEY);
+        assert!(shm.create_memory(KEY_ZERO_SIZE_NOOP, TEST_SIZE).is_ok());
+        assert!(shm.load_memory(KEY_ZERO_SIZE_NOOP, 0).is_err());
+        assert!(shm.shared_memory_map.get(&KEY_ZERO_SIZE_NOOP).is_some());
+        shm.destroy_memory(KEY_ZERO_SIZE_NOOP);
     }
 
     #[test]
     fn lock_unknown_key_returns_none() {
         let mut shm = SharedMemoryMmap::new();
-        assert!(shm.lock_memory(TEST_KEY).is_err());
-        shm.unlock_memory(TEST_KEY);
+        assert!(shm.lock_memory(KEY_LOCK_UNKNOWN).is_err());
+        shm.unlock_memory(KEY_LOCK_UNKNOWN);
     }
 }
