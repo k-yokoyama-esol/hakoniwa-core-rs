@@ -5,4 +5,5 @@
 //! modules so they are left untouched until they are ready to port.
 
 pub mod context;
+pub mod rpc;
 pub mod simulation;

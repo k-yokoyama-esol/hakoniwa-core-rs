@@ -35,7 +35,7 @@ pub struct HakoAssetEntryType {
 
 /// Asset event types
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HakoAssetEventType {
     None = 0,
     Start = 1,
@@ -47,7 +47,7 @@ pub enum HakoAssetEventType {
 
 /// Asset event entry for simulation state tracking
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct HakoAssetEntryEventType {
     pub pid: u32,
     pub ctime: HakoTimeType,

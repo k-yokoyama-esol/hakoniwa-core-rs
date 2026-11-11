@@ -430,6 +430,23 @@ impl HakoMasterData {
         }
     }
 
+    /// Mutably borrow the asset event entry at index `id` (registered).
+    ///
+    /// Some call sites (notably `notify`) need to write back into the shared
+    /// master-data segment — stamping the event and clearing the feedback flag —
+    /// which a shared borrow cannot express. This mirrors the C++ non-const
+    /// access to `assets_ev[i]`. The caller must hold the master lock; the
+    /// field access is therefore unsafely mutable.
+    pub fn mut_get_asset_event_nolock(&mut self, id: HakoAssetIdType) -> Option<&mut HakoAssetEntryEventType> {
+        if (0..HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType).contains(&id)
+            && unsafe { (*self.master_datap).assets[id as usize].asset_type } != HakoAssetType::Unknown
+        {
+            Some(unsafe { &mut (*self.master_datap).assets_ev[id as usize] })
+        } else {
+            None
+        }
+    }
+
     /// Borrow the asset entry named `name` (registered).
     ///
     /// Mirrors the C++ `get_asset_nolock(name)`.
