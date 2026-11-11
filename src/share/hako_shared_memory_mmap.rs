@@ -1,8 +1,7 @@
 //! Memory-mapped file implementation using memmap2
 
-use memmap2::{Mmap, MmapMut};
+use memmap2::MmapMut;
 use std::fs::File;
-use std::path::Path;
 
 /// Memory-mapped file operations
 pub struct HakoSharedMemoryMmap {
@@ -36,7 +35,7 @@ impl HakoSharedMemoryMmap {
         Ok(())
     }
 
-    pub fn open(&mut self, size: usize) -> std::io::Result<()> {
+    pub fn open(&mut self, _size: usize) -> std::io::Result<()> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

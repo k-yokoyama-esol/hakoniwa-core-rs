@@ -1,32 +1,39 @@
 //! File locking using filelock crate for cross-platform support
 
-use filelock::FileLock;
-use std::fs::OpenOptions;
+use filelock::{FileLock, OwnedFileLockGuard};
 
 /// File lock handle
+///
+/// Rust port of `hako::utils::flock::HakoFlockObject`. A lock is expressed as a
+/// file on disk; holding the lock keeps an [`OwnedFileLockGuard`] alive, which
+/// releases the lock on drop. The guard is borrowed across threads by the C++
+/// `FileLock` API surface (`hako_flock_acquire`/`release`), so it is stored
+/// owned here.
 pub struct HakoFlockObject {
-    lock: Option<FileLock>,
+    guard: Option<OwnedFileLockGuard>,
     path: String,
 }
 
 impl HakoFlockObject {
     pub fn new(path: String) -> Self {
-        Self { lock: None, path }
+        Self { guard: None, path }
     }
 
     pub fn acquire(&mut self) -> Result<(), std::io::Error> {
-        let mut file_lock = FileLock::new(&self.path)?;
-        file_lock.lock()?;
-        self.lock = Some(file_lock);
+        let file_lock = FileLock::new(&self.path)?;
+        // `lock_owned` transfers ownership of the `FileLock` into a guard that
+        // lives as long as we keep it stored in `self.guard`; dropping the guard
+        // releases the file lock.
+        self.guard = Some(file_lock.lock_owned()?);
         Ok(())
     }
 
     pub fn release(&mut self) {
-        self.lock = None;
+        self.guard = None;
     }
 
     pub fn is_locked(&self) -> bool {
-        self.lock.is_some()
+        self.guard.is_some()
     }
 }
 

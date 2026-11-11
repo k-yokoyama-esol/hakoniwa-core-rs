@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::os::raw::{c_char, c_void};
 use std::path::Path;
-use std::ptr;
 
 /// Append a message to `/tmp/hako_mmap_dbg.log`, flushing immediately so the
 /// output survives a hard crash (SIGSEGV/SIGABRT). Used for debugging the mmap
@@ -322,7 +321,7 @@ impl SharedMemoryMmap {
                 let found_version = (*metap).version;
                 let found_data_size = (*metap).data_size;
                 if found_magic != HAKO_SHM_MAGIC {
-                    unsafe { hako_mmap_close(mmap_obj) };
+                    hako_mmap_close(mmap_obj);
                     return Err(SharedMemoryError::MagicMismatch {
                         key,
                         found: found_magic,
@@ -330,7 +329,7 @@ impl SharedMemoryMmap {
                     });
                 }
                 if found_version != HAKO_SHM_LAYOUT_VERSION {
-                    unsafe { hako_mmap_close(mmap_obj) };
+                    hako_mmap_close(mmap_obj);
                     return Err(SharedMemoryError::VersionMismatch {
                         key,
                         found: found_version,
@@ -338,7 +337,7 @@ impl SharedMemoryMmap {
                     });
                 }
                 if found_data_size as usize != size {
-                    unsafe { hako_mmap_close(mmap_obj) };
+                    hako_mmap_close(mmap_obj);
                     return Err(SharedMemoryError::SizeMismatch {
                         key,
                         found: found_data_size,

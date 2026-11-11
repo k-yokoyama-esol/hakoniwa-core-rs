@@ -6,8 +6,8 @@ use crate::share::hako_shared_memory::HakoSharedMemory;
 pub struct HakoSharedMemoryFactory;
 
 impl HakoSharedMemoryFactory {
-    pub fn create_shared_memory(shm_type: &str) -> HakoSharedMemory {
-        let mut shm = HakoSharedMemory::new();
+    pub fn create_shared_memory(_shm_type: &str) -> HakoSharedMemory {
+        let shm = HakoSharedMemory::new();
         // TODO: Support different types (shm, file, etc.)
         shm
     }

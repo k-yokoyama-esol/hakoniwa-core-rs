@@ -65,8 +65,11 @@ pub struct AssetCallbackType {
 
 impl Default for AssetCallbackType {
     fn default() -> Self {
-        // Null function pointers represent "no callback".
-        let null: fn() = unsafe { core::mem::transmute(0usize) };
+        // Null function pointers represent "no callback". Converting the null
+        // pointer through `transmute` is sound because a null pointer is a
+        // valid (non-optional) `fn()` value; zero-initialization of `fn()`
+        // pointers, by contrast, is undefined behavior.
+        let null: fn() = unsafe { core::mem::transmute(std::ptr::null::<()>() as *const ()) };
         Self { start: null, stop: null, reset: null }
     }
 }

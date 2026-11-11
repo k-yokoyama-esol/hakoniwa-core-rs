@@ -2,8 +2,6 @@
 
 use memmap2::MmapMut;
 use std::fs::OpenOptions;
-use std::path::Path;
-use std::sync::Arc;
 
 /// Shared memory handle
 pub struct HakoSharedMemory {
@@ -73,6 +71,19 @@ impl HakoSharedMemory {
     pub fn get_semid(&self, _id: i32) -> i32 {
         // File locking ID
         1
+    }
+
+    /// Destroy (truncate + close) the shared-memory segment.
+    ///
+    /// Rust port of the C++ `destroy_memory`. The mmap is dropped (releasing the
+    /// mapping) and the backing file is truncated so a subsequent `create_memory`
+    /// starts from a clean slate. Returns an error if the file cannot be removed.
+    pub fn destroy_memory(&mut self, _id: i32) -> Result<(), std::io::Error> {
+        // Drop the mmap (unmap), then truncate the backing file to zero size.
+        self.mmap = None;
+        let file = std::fs::OpenOptions::new().write(true).open(&self.path)?;
+        file.set_len(0)?;
+        Ok(())
     }
 }
 

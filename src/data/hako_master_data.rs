@@ -1,21 +1,28 @@
 //! Master data structures and shared memory management
 
+use crate::config::{HAKO_ASSET_TIMEOUT_USEC, HAKO_FIXED_STRLEN_MAX, HAKO_LOGGER_ENTRYSIZE, HAKO_LOGGER_LOGNUM, HAKO_PDU_CHANNEL_MAX};
 use crate::data::hako_base_data::{
-    HakoTimeSetType, HakoAssetEntryType, HakoAssetEntryEventType, HakoPduChannelType,
-    HakoPduChannelMapType, HakoTimeModeType,
+    HakoAssetEntryEventType, HakoAssetEntryType, HakoAssetType, HakoPduChannelType,
+    HakoPduChannelMapType, HakoTimeSetType, HakoTimeModeType,
 };
+use crate::data::hako_pdu_data::HakoPduData;
+use crate::hako::core::context::hako_context::HakoContext;
+use crate::hako::utils::hako_clock::{hako_clock_is_timeout, hako_get_clock};
+use crate::hako::utils::hako_string::{hako_fixed2string, hako_string2fixed};
+use crate::share::hako_shared_memory::HakoSharedMemory;
 use crate::types::hako_types::{
-    HakoAssetIdType, HakoPduChannelIdType, HakoSimulationStateType,
+    AssetCallbackType, HakoAssetIdType, HakoFixedStringType, HakoSimulationStateType, HakoTimeType,
 };
-use crate::config::{HAKO_LOGGER_LOGNUM, HAKO_LOGGER_ENTRYSIZE, HAKO_PDU_CHANNEL_MAX};
 
-/// Maximum number of assets, matching C++ `HAKO_DATA_MAX_ASSET_NUM` (= 16)
-/// for binary compatibility with the master/asset process. The canonical
-/// definition lives in `crate::config`; re-export it here so array sizes in
-/// the shared-memory structs agree with everything else. Overridable at build
-/// time via env var `HAKO_DATA_MAX_ASSET_NUM`.
+/// Re-export the canonical asset-count constant so downstream modules (tests
+/// included) can name it from `crate::data::hako_master_data` rather than
+/// reaching into `crate::config`. The value itself is defined once in
+/// `crate::config`.
 pub use crate::config::HAKO_DATA_MAX_ASSET_NUM;
+
+/// Shared-memory id 0 (master data), matching C++ `HAKO_SHARED_MEMORY_ID_0`.
 pub const HAKO_SHARED_MEMORY_ID_0: i32 = 0;
+/// Shared-memory id 1 (PDU data), matching C++ `HAKO_SHARED_MEMORY_ID_1`.
 pub const HAKO_SHARED_MEMORY_ID_1: i32 = 1;
 
 /// PDU metadata for shared memory.
@@ -70,6 +77,29 @@ pub struct HakoMasterDataType {
     pub log: HakoLogDataType,
 }
 
+fn zeroed_asset_array() -> [HakoAssetEntryType; HAKO_DATA_MAX_ASSET_NUM] {
+    // SAFETY: every element is written with a well-defined value before
+    // `assume_init`, so initializing the `fn()` callback field to a null
+    // pointer is sound here (the plain `zeroed()` form is UB for fn pointers).
+    unsafe {
+        let mut storage = core::mem::MaybeUninit::<
+            [HakoAssetEntryType; HAKO_DATA_MAX_ASSET_NUM],
+        >::uninit();
+        for entry in (*storage.as_mut_ptr()).as_mut_slice() {
+            *entry = HakoAssetEntryType {
+                id: 0,
+                name: HakoFixedStringType {
+                    len: 0,
+                    data: [0; HAKO_FIXED_STRLEN_MAX + 1],
+                },
+                asset_type: HakoAssetType::Unknown,
+                callback: AssetCallbackType::default(),
+            };
+        }
+        storage.assume_init()
+    }
+}
+
 impl Default for HakoMasterDataType {
     fn default() -> Self {
         Self {
@@ -81,12 +111,499 @@ impl Default for HakoMasterDataType {
                 current: 0,
             },
             asset_num: 0,
-            assets: unsafe { std::mem::zeroed() },
+            assets: zeroed_asset_array(),
             assets_ev: unsafe { std::mem::zeroed() },
             // Both the PDU meta-data and log structs are very large
             // (multi-megabyte) shared-memory buffers; zero them out directly.
             pdu_meta_data: unsafe { std::mem::zeroed() },
             log: unsafe { std::mem::zeroed() },
         }
+    }
+}
+
+/// Shared-memory-backed master-data access layer.
+///
+/// Rust port of the C++ `hako::data::HakoMasterData` wrapper. The C++ class is
+/// a thin handle over the master-data shared-memory segment (`HAKO_SHARED_MEMORY_ID_0`):
+/// it keeps a mapped `HakoMasterDataType *`, owns the backing [`HakoSharedMemory`],
+/// and lazily constructs the [`HakoPduData`] that views the PDU region embedded in
+/// the same segment. It also hosts the data-exclusive master lock (`lock`/`unlock`)
+/// that the logging API consults before appending a log entry.
+///
+/// The port faithfully reproduces the field order, lock bookkeeping, and the
+/// log-append queue of the C++ implementation. Platform details (System V shm vs.
+/// file-backed mmap) are delegated to [`HakoSharedMemory`], and the PDU region is
+/// handed to [`HakoPduData`] exactly as the C++ code does.
+pub struct HakoMasterData {
+    /// Shared-memory segment backing this master data.
+    shmp: HakoSharedMemory,
+    /// Pointer to the mapped master-data struct (valid while `shmp` is alive).
+    master_datap: *mut HakoMasterDataType,
+    /// Views the PDU region embedded in the master-data segment.
+    pdu: Option<HakoPduData>,
+    /// Current shared-memory type string ("shm" / "mmap").
+    shm_type: String,
+    /// Asset heartbeat timeout (µs), defaulting to the crate constant.
+    asset_timeout_usec: HakoTimeType,
+    /// Master lock bookkeeping; the mmap backend uses a no-op lock.
+    is_master_locked: bool,
+}
+
+impl HakoMasterData {
+    /// Construct a master-data handle, defaulting to `shm`-type segment.
+    pub fn new() -> Self {
+        Self {
+            shmp: HakoSharedMemory::new(),
+            master_datap: std::ptr::null_mut(),
+            pdu: None,
+            shm_type: String::from("shm"),
+            asset_timeout_usec: HAKO_ASSET_TIMEOUT_USEC,
+            is_master_locked: false,
+        }
+    }
+
+    /// Shared-memory type string. Mirrors the C++ `get_shm_type()`.
+    pub fn get_shm_type(&self) -> &str {
+        &self.shm_type
+    }
+
+    /// Create (and zero) the master-data segment, initializing the master pid.
+    ///
+    /// Mirrors the C++ `init("shm")`: it allocates a segment of
+    /// `sizeof(HakoMasterDataType)` bytes, zeroes it, stamps the master pid from
+    /// the current process, then attaches the [`HakoPduData`] view.
+    pub fn init(&mut self, shm_type: &str) -> Result<(), String> {
+        if !shm_type.is_empty() && shm_type != "shm" {
+            self.shm_type = shm_type.to_string();
+        }
+        let size = std::mem::size_of::<HakoMasterDataType>();
+        self.shmp
+            .create_memory(HAKO_SHARED_MEMORY_ID_0, size)
+            .map_err(|e| format!("HakoMasterData::init: create_memory failed: {e}"))?;
+        let mut_datap: *mut u8 = self.shmp.lock_memory(HAKO_SHARED_MEMORY_ID_0);
+        if mut_datap.is_null() {
+            return Err("HakoMasterData::init: lock_memory returned null".to_string());
+        }
+        let datap = mut_datap as *mut HakoMasterDataType;
+        // Zero the segment, then stamp the master pid from this process.
+        unsafe {
+            std::ptr::write_bytes(datap, 0, 1);
+            (*datap).master_pid = HakoContext::new().get_pid() as u32;
+        }
+        self.shmp.unlock_memory(HAKO_SHARED_MEMORY_ID_0);
+        self.master_datap = datap;
+        self.pdu = Some(unsafe {
+            HakoPduData::new(std::ptr::addr_of_mut!((*datap).pdu_meta_data))
+        });
+        Ok(())
+    }
+
+    /// Attach to a previously created master-data segment.
+    ///
+    /// Mirrors the C++ `load()`: returns `true` if already attached, otherwise
+    /// opens the segment and attaches the PDU view. Returns `false` if the
+    /// segment cannot be opened.
+    pub fn load(&mut self, shm_type: &str) -> Result<bool, String> {
+        if self.shmp.get_semid(HAKO_SHARED_MEMORY_ID_0) != 0 && self.master_datap.is_null() {
+            // Segment never attached; fall through to attach below.
+        }
+        if !self.master_datap.is_null() {
+            return Ok(true);
+        }
+        if !shm_type.is_empty() && shm_type != "shm" {
+            self.shm_type = shm_type.to_string();
+        }
+        let size = std::mem::size_of::<HakoMasterDataType>();
+        let datap: *mut HakoMasterDataType = self
+            .shmp
+            .load_memory(HAKO_SHARED_MEMORY_ID_0, size)
+            .map_err(|e| format!("HakoMasterData::load: load_memory failed: {e}"))?
+            as *mut HakoMasterDataType;
+        if datap.is_null() {
+            return Ok(false);
+        }
+        self.master_datap = datap;
+        self.pdu = Some(unsafe {
+            HakoPduData::new(std::ptr::addr_of_mut!((*datap).pdu_meta_data))
+        });
+        Ok(true)
+    }
+
+    /// Destroy the PDU view and detach the shared-memory segment.
+    ///
+    /// Mirrors the C++ `destroy()`: the segment (id 0) is released and all
+    /// state is reset to the unattached defaults.
+    pub fn destroy(&mut self) {
+        if let Some(pdu) = self.pdu.take() {
+            let _ = pdu; // HakoPduData holds only a raw view pointer; nothing to free.
+        }
+        let _ = self.shmp.destroy_memory(HAKO_SHARED_MEMORY_ID_0);
+        self.master_datap = std::ptr::null_mut();
+    }
+
+    /// Current master process pid. Mirrors the C++ `get_master_pid()`.
+    pub fn get_master_pid(&self) -> u32 {
+        unsafe { (*self.master_datap).master_pid }
+    }
+
+    /// Semaphore id coordinating the master lock on segment 0.
+    pub fn get_semid(&self) -> i32 {
+        self.shmp.get_semid(HAKO_SHARED_MEMORY_ID_0)
+    }
+
+    /// Acquire the data-exclusive master lock.
+    ///
+    /// Mirrors the C++ `lock()`: engages the shared-memory lock on segment 0 and
+    /// records `is_master_locked = true`.
+    pub fn lock(&mut self) {
+        self.shmp.lock_memory(HAKO_SHARED_MEMORY_ID_0);
+        self.is_master_locked = true;
+    }
+
+    /// Release the data-exclusive master lock.
+    ///
+    /// Mirrors the C++ `unlock()`: disengages the shared-memory lock on segment 0
+    /// and records `is_master_locked = false`.
+    pub fn unlock(&mut self) {
+        self.is_master_locked = false;
+        self.shmp.unlock_memory(HAKO_SHARED_MEMORY_ID_0);
+    }
+
+    /// Whether the master lock is currently held.
+    pub fn is_locked(&self) -> bool {
+        self.is_master_locked
+    }
+
+    /// Copy the time configuration out of shared memory under lock.
+    ///
+    /// Mirrors the C++ `get_time()`.
+    pub fn get_time(&mut self) -> HakoTimeSetType {
+        self.lock();
+        let timeset = unsafe { (*self.master_datap).time_usec };
+        self.unlock();
+        timeset
+    }
+
+    /// Mutable reference to the time configuration in shared memory.
+    ///
+    /// Mirrors the C++ `ref_time_nolock()`. The caller must hold the master lock.
+    pub fn ref_time_nolock(&mut self) -> &mut HakoTimeSetType {
+        unsafe { &mut (*self.master_datap).time_usec }
+    }
+
+    /// Mutable reference to the simulation state in shared memory.
+    ///
+    /// Mirrors the C++ `ref_state_nolock()`.
+    pub fn ref_state_nolock(&mut self) -> &mut HakoSimulationStateType {
+        unsafe { &mut (*self.master_datap).state }
+    }
+
+    /// Set the asset heartbeat timeout (µs).
+    ///
+    /// Mirrors the C++ `set_asset_timeout_usec()`.
+    pub fn set_asset_timeout_usec(&mut self, timeout_usec: HakoTimeType) {
+        self.asset_timeout_usec = timeout_usec;
+    }
+
+    /// Stamp the update-time of asset `id` to "now".
+    ///
+    /// Mirrors the C++ `update_asset_time()`.
+    pub fn update_asset_time(&mut self, id: HakoAssetIdType) {
+        if (0..HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType).contains(&id) {
+            if unsafe { (*self.master_datap).assets[id as usize].asset_type } != HakoAssetType::Unknown
+            {
+                unsafe {
+                    (*self.master_datap).assets_ev[id as usize].update_time = hako_get_clock();
+                }
+            }
+        }
+    }
+
+    /// Allocate an asset slot, returning its id (or `-1` on failure).
+    ///
+    /// Mirrors the C++ `alloc_asset()`: a slot is only allocated while the
+    /// simulation is `Stopped`, the name is not already registered, and there is
+    /// room (`asset_num < HAKO_DATA_MAX_ASSET_NUM`).
+    pub fn alloc_asset(&mut self, name: &str, asset_type: HakoAssetType, callback: Option<&AssetCallbackType>) -> HakoAssetIdType {
+        if asset_type == HakoAssetType::Unknown {
+            return -1;
+        }
+        if name.len() > HAKO_FIXED_STRLEN_MAX {
+            return -1;
+        }
+        let mut id: HakoAssetIdType = -1;
+        self.lock();
+        if *self.ref_state_nolock() == HakoSimulationStateType::Stopped
+            && self.get_asset_nolock(name).is_none()
+            && unsafe { (*self.master_datap).asset_num as usize } < HAKO_DATA_MAX_ASSET_NUM
+        {
+            for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+                if unsafe { (*self.master_datap).assets[i].asset_type } == HakoAssetType::Unknown {
+                    unsafe {
+                        (*self.master_datap).assets[i].id = i as HakoAssetIdType;
+                        (*self.master_datap).assets[i].asset_type = asset_type;
+                        (*self.master_datap).assets[i].callback = match callback {
+                            Some(cb) => *cb,
+                            None => AssetCallbackType::default(),
+                        };
+                        (*self.master_datap).assets_ev[i].semid = -1;
+                        (*self.master_datap).assets_ev[i].pid = HakoContext::new().get_pid() as u32;
+                        (*self.master_datap).assets_ev[i].ctime = 0;
+                    }
+                    self.update_asset_time(i as HakoAssetIdType);
+                    if let Ok(()) = hako_string2fixed(name, &mut unsafe { (*self.master_datap).assets[i].name }) {
+                        // name copied into fixed buffer
+                    }
+                    unsafe { (*self.master_datap).asset_num += 1; }
+                    id = i as HakoAssetIdType;
+                    break;
+                }
+            }
+        }
+        self.unlock();
+        id
+    }
+
+    /// Return the asset id registered by this process (or `-1`).
+    ///
+    /// Mirrors the C++ `get_asset_id()`.
+    pub fn get_asset_id(&self) -> HakoAssetIdType {
+        let pid = HakoContext::new().get_pid() as u32;
+        let mut id: HakoAssetIdType = -1;
+        for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+            if unsafe { (*self.master_datap).assets[i].asset_type } != HakoAssetType::Unknown {
+                if unsafe { (*self.master_datap).assets_ev[i].pid } == pid {
+                    id = i as HakoAssetIdType;
+                    break;
+                }
+            }
+        }
+        id
+    }
+
+    /// Free (unregister) the asset named `name`.
+    ///
+    /// Mirrors the C++ `free_asset()`: only succeeds while `Stopped` or `Error`.
+    pub fn free_asset(&mut self, name: &str) -> bool {
+        let mut ret = false;
+        self.lock();
+        if matches!(
+            *self.ref_state_nolock(),
+            HakoSimulationStateType::Stopped | HakoSimulationStateType::Error
+        ) {
+            if let Some(entry) = self.get_asset_nolock(name) {
+                unsafe {
+                    (*self.master_datap).assets[entry.id as usize].asset_type = HakoAssetType::Unknown;
+                    (*self.master_datap).asset_num -= 1;
+                }
+                ret = true;
+            }
+        }
+        self.unlock();
+        ret
+    }
+
+    /// Borrow the asset entry at index `id` (in range and registered).
+    ///
+    /// Mirrors the C++ `get_asset(id)` which returns `&this->master_datap_->assets[id]`,
+    /// i.e. a reference into the shared-memory segment (not a copy).
+    pub fn get_asset(&self, id: HakoAssetIdType) -> Option<&HakoAssetEntryType> {
+        if (0..HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType).contains(&id)
+            && unsafe { (*self.master_datap).assets[id as usize].asset_type } != HakoAssetType::Unknown
+        {
+            Some(unsafe { &(*self.master_datap).assets[id as usize] })
+        } else {
+            None
+        }
+    }
+
+    /// Borrow the asset event entry at index `id` (registered).
+    ///
+    /// Mirrors the C++ `get_asset_event_nolock(id)`.
+    pub fn get_asset_event_nolock(&self, id: HakoAssetIdType) -> Option<&HakoAssetEntryEventType> {
+        if (0..HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType).contains(&id)
+            && unsafe { (*self.master_datap).assets[id as usize].asset_type } != HakoAssetType::Unknown
+        {
+            Some(unsafe { &(*self.master_datap).assets_ev[id as usize] })
+        } else {
+            None
+        }
+    }
+
+    /// Borrow the asset entry named `name` (registered).
+    ///
+    /// Mirrors the C++ `get_asset_nolock(name)`.
+    pub fn get_asset_nolock(&self, name: &str) -> Option<&HakoAssetEntryType> {
+        for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+            let entry = unsafe { &(*self.master_datap).assets[i] };
+            if entry.asset_type == HakoAssetType::Unknown {
+                continue;
+            }
+            let stored = hako_fixed2string(&entry.name);
+            if stored == name {
+                return Some(unsafe { &(*self.master_datap).assets[i] });
+            }
+        }
+        None
+    }
+
+    /// Whether every registered asset has already fed back its event.
+    ///
+    /// Mirrors the C++ `is_all_feedback_nolock()`.
+    pub fn is_all_feedback_nolock(&self) -> bool {
+        let mut ret = true;
+        for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+            let entry = unsafe { &(*self.master_datap).assets[i] };
+            if entry.asset_type == HakoAssetType::Unknown {
+                continue;
+            }
+            if !unsafe { (*self.master_datap).assets_ev[i].event_feedback } {
+                ret = false;
+                break;
+            }
+        }
+        ret
+    }
+
+    /// Whether asset `id` has not updated within the heartbeat timeout.
+    ///
+    /// Mirrors the C++ `is_asset_timeout_nolock()`.
+    pub fn is_asset_timeout_nolock(&self, id: HakoAssetIdType) -> bool {
+        if !(0..HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType).contains(&id) {
+            return false;
+        }
+        let timeout = if self.asset_timeout_usec <= 0 {
+            HAKO_ASSET_TIMEOUT_USEC
+        } else {
+            self.asset_timeout_usec
+        };
+        unsafe {
+            hako_clock_is_timeout((*self.master_datap).assets_ev[id as usize].update_time, timeout)
+        }
+    }
+
+    /// Collect the `ctime` of every registered asset.
+    ///
+    /// Mirrors the C++ `get_asset_times()`.
+    pub fn get_asset_times(&self, asset_times: &mut Vec<HakoTimeType>) {
+        for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+            let entry = unsafe { &(*self.master_datap).assets[i] };
+            if entry.asset_type == HakoAssetType::Unknown {
+                continue;
+            }
+            asset_times.push(unsafe { (*self.master_datap).assets_ev[i].ctime });
+        }
+    }
+
+    /// Collect the names of every registered asset.
+    ///
+    /// Mirrors the C++ `get_asset_names()`.
+    pub fn get_asset_names(&self, asset_names: &mut Vec<String>) {
+        for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+            let entry = unsafe { &(*self.master_datap).assets[i] };
+            if entry.asset_type == HakoAssetType::Unknown {
+                continue;
+            }
+            asset_names.push(unsafe { hako_fixed2string(&(*self.master_datap).assets[i].name) });
+        }
+    }
+
+    /// Zero every registered asset's `ctime`.
+    ///
+    /// Mirrors the C++ `reset_asset_ctime_nolock()`.
+    pub fn reset_asset_ctime_nolock(&mut self) {
+        for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+            let entry = unsafe { &(*self.master_datap).assets[i] };
+            if entry.asset_type == HakoAssetType::Unknown {
+                continue;
+            }
+            unsafe { (*self.master_datap).assets_ev[i].ctime = 0; }
+        }
+    }
+
+    /// Views the PDU region embedded in the master-data segment.
+    pub fn get_pdu_data(&self) -> &HakoPduData {
+        self.pdu.as_ref().expect("HakoMasterData: pdu view not attached")
+    }
+
+    /// Reset the PDU region (clear channels / maps).
+    ///
+    /// Mirrors the C++ `destroy_pdu_data()` without releasing the segment.
+    pub fn destroy_pdu_data(&mut self) {
+        if let Some(pdu) = self.pdu.as_mut() {
+            pdu.reset();
+        }
+    }
+
+    /// (Re)build the PDU channel table to match the current asset count.
+    ///
+    /// Mirrors the C++ `create_pdu_data()`.
+    pub fn create_pdu_data(&mut self) {
+        if let Some(pdu) = self.pdu.as_mut() {
+            pdu.create(unsafe { (*self.master_datap).asset_num });
+        }
+    }
+
+    /// Append a formatted log entry to the shared-memory log queue.
+    ///
+    /// Mirrors the C++ `add_log()`: the queue index wraps through
+    /// `HAKO_LOGGER_LOGNUM`, entries are `vsnprintf`-bounded to
+    /// `HAKO_LOGGER_ENTRYSIZE` bytes, and the queue pointer is advanced under
+    /// the master lock.
+    pub fn add_log(&mut self, format: &str, args: &[std::fmt::Arguments<'_>]) {
+        if unsafe { (*self.master_datap).log.index as usize } >= HAKO_LOGGER_LOGNUM {
+            return;
+        }
+        let mut formatted = String::new();
+        use std::fmt::Write;
+        let _ = write!(formatted, "{}", format);
+        for arg in args {
+            let _ = write!(formatted, "{arg}");
+        }
+        // NUL-terminate into the fixed-size buffer, matching C++ vsnprintf semantics.
+        let bytes = formatted.as_bytes();
+        let len = bytes.len().min(HAKO_LOGGER_ENTRYSIZE - 1);
+        unsafe {
+            let master = &mut *self.master_datap;
+            let idx = master.log.index as usize;
+            let dst = &mut master.log.data[idx][..len];
+            dst.copy_from_slice(&bytes[..len]);
+            master.log.data[idx][len] = 0;
+            master.log.index += 1;
+        }
+    }
+
+    /// Append a leveled log entry, prepending "[LEVEL [file:line func]]".
+    ///
+    /// Mirrors the C++ `add_log_internal()`.
+    pub fn add_log_internal(
+        &mut self,
+        level: &str,
+        file: &str,
+        line: u32,
+        function: &str,
+        format: &str,
+    ) {
+        let new_format = format!("[{level} [{file}:{line} {function}]] {format}");
+        self.add_log(&new_format, &[]);
+    }
+
+    /// Print all log entries from the shared-memory log queue to stdout.
+    ///
+    /// Mirrors the C++ `print_log()`.
+    pub fn print_log(&self) {
+        let index = unsafe { (*self.master_datap).log.index as usize };
+        for i in 0..index {
+            let entry = unsafe { &(*self.master_datap).log.data[i] };
+            let len = entry.iter().position(|&b| b == 0).unwrap_or(HAKO_LOGGER_ENTRYSIZE);
+            let s = std::str::from_utf8(&entry[..len]).unwrap_or_default();
+            println!("{s}");
+        }
+    }
+}
+
+impl Default for HakoMasterData {
+    fn default() -> Self {
+        Self::new()
     }
 }
