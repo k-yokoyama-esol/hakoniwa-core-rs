@@ -33,3 +33,8 @@
 
 cmake-build/
 target/
+
+# Build artifacts from shared-memory tests
+flock
+flock.bin
+mmap-*.bin
