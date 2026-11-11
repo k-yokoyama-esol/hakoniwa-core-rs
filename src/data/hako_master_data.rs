@@ -550,7 +550,7 @@ impl HakoMasterData {
     /// `HAKO_LOGGER_LOGNUM`, entries are `vsnprintf`-bounded to
     /// `HAKO_LOGGER_ENTRYSIZE` bytes, and the queue pointer is advanced under
     /// the master lock.
-    pub fn add_log(&mut self, format: &str, args: &[std::fmt::Arguments<'_>]) {
+    pub fn add_log(&self, format: &str, args: &[std::fmt::Arguments<'_>]) {
         if unsafe { (*self.master_datap).log.index as usize } >= HAKO_LOGGER_LOGNUM {
             return;
         }
@@ -577,7 +577,7 @@ impl HakoMasterData {
     ///
     /// Mirrors the C++ `add_log_internal()`.
     pub fn add_log_internal(
-        &mut self,
+        &self,
         level: &str,
         file: &str,
         line: u32,
