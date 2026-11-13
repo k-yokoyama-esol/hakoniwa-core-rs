@@ -128,10 +128,6 @@ macro_rules! hako_log_error {
     };
 }
 
-/// Format + log an ERROR-level message.
-
-/// Format + log an INFO-level message.
-
 #[cfg(test)]
 mod tests {
     use super::*;

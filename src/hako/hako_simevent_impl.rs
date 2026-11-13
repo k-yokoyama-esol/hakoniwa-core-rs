@@ -50,6 +50,7 @@ impl HakoSimulationEventController {
     }
 
     #[inline]
+    #[allow(clippy::mut_from_ref)]
     fn master(&self) -> &mut HakoMasterData {
         // SAFETY: segment lives for process lifetime; the simevent controller
         // is the sole owner of this segment view.

@@ -59,10 +59,10 @@ pub const HAKO_SHARED_MEMORY_BASE_ID: i32 = 0x00FF;
 
 /// Shared-memory id 0 (master data).
 #[allow(unused)]
-pub const HAKO_SHARED_MEMORY_ID_0: i32 = 0x0 + HAKO_SHARED_MEMORY_BASE_ID;
+pub const HAKO_SHARED_MEMORY_ID_0: i32 = HAKO_SHARED_MEMORY_BASE_ID;
 /// Shared-memory id 1 (PDU data).
 #[allow(unused)]
-pub const HAKO_SHARED_MEMORY_ID_1: i32 = 0x1 + HAKO_SHARED_MEMORY_BASE_ID;
+pub const HAKO_SHARED_MEMORY_ID_1: i32 = HAKO_SHARED_MEMORY_BASE_ID;
 /// Shared-memory id 2 (recv-event extension).
 #[allow(unused)]
 pub const HAKO_SHARED_MEMORY_ID_2: i32 = 0x2 + HAKO_SHARED_MEMORY_BASE_ID;
@@ -81,7 +81,7 @@ pub const HAKO_LOGGER_FILE_EXTENSION: &str = ".log";
 pub const HAKO_LOGGER_ENTRYSIZE: usize = 256;
 /// Default logger max size (bytes).
 #[allow(unused)]
-pub const HAKO_LOGGER_MAXSIZE: usize = (1024 * 1024 * 1);
+pub const HAKO_LOGGER_MAXSIZE: usize = 1024 * 1024;
 /// Default logger number of entries.
 #[allow(unused)]
 pub const HAKO_LOGGER_LOGNUM: usize = HAKO_LOGGER_MAXSIZE / HAKO_LOGGER_ENTRYSIZE;

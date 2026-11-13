@@ -37,6 +37,12 @@ fn is_same_process(pid: u32) -> bool {
     HakoContext::new().is_same_pid(pid as i32)
 }
 
+// `not_unsafe_ptr_arg_deref` is triggered because this free function
+// dereferences `master_data` (a raw pointer) inside `unsafe {}` blocks. The
+// dereferences are pre-guarded by an `is_null()` check at the top, so the
+// function is already safe to call with a non-null pointer. Marking the whole
+// public signature `unsafe fn` would break the call site (`rpc::notify`).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn notify(master_data: *mut HakoMasterData, asset_id: HakoAssetIdType, event_id: HakoAssetEventType) {
     if master_data.is_null() {
         return;

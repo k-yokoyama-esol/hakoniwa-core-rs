@@ -85,7 +85,6 @@ pub fn destroy() {
     let context = HakoContext::new();
     if let Some(data) = MASTER_DATA.get() {
         if !context.is_same_pid(data.get_master_pid() as i32) {
-            return;
         }
         // The shared-memory mapping stays mapped (the C++ counterpart leaks it
         // too). The owning `Box` stays owned by the OnceLock (immutable once

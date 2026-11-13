@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::types::hako_types::{HakoFixedStringType, HakoSimulationStateType, HakoAssetIdType};
+    use crate::types::hako_types::{HakoFixedStringType, HakoSimulationStateType};
     use crate::data::hako_base_data::{HakoTimeSetType, HakoAssetType};
     use crate::data::hako_master_data::{HakoMasterDataType, HAKO_DATA_MAX_ASSET_NUM};
 

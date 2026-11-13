@@ -25,7 +25,7 @@ fn log_dbg(msg: impl std::fmt::Display) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
+        
         .append(true)
         .open("/tmp/hako_mmap_dbg.log")
     {
@@ -424,6 +424,7 @@ mod tests {
 
     /// Point the config loader at the workspace `cpp_core_config.json` for the
     /// duration of a test, then restore the previous value.
+    #[allow(dead_code)]
     fn use_workspace_config() {
         // The repo ships this config at the crate root.
         let mut path = std::env::current_dir().unwrap_or_default();
@@ -447,7 +448,7 @@ mod tests {
         assert_eq!(unsafe { (*info.addr).data_size }, TEST_SIZE as u64);
         shm.destroy_memory(KEY_ROUNDTRIP);
         assert_eq!(shm.get_semid(KEY_ROUNDTRIP), -1);
-        assert!(shm.shared_memory_map.get(&KEY_ROUNDTRIP).is_none());
+        assert!(!shm.shared_memory_map.contains_key(&KEY_ROUNDTRIP));
     }
 
     #[test]
@@ -496,6 +497,7 @@ mod tests {
         log_dbg(format!("DEBUG header_bytes len={}", header_bytes.len()));
         let mut file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(true)
             .write(true)
             .read(true)
             .open(&path)
@@ -514,7 +516,7 @@ mod tests {
             SharedMemoryError::SizeMismatch { .. } => {}
             other => panic!("expected SizeMismatch, got {:?}", other),
         }
-        assert!(shm.shared_memory_map.get(&KEY_WRONG_SIZE).is_none());
+        assert!(!shm.shared_memory_map.contains_key(&KEY_WRONG_SIZE));
     }
 
     #[test]
@@ -522,7 +524,7 @@ mod tests {
         let mut shm = SharedMemoryMmap::new();
         assert!(shm.create_memory(KEY_ZERO_SIZE_NOOP, TEST_SIZE).is_ok());
         assert!(shm.load_memory(KEY_ZERO_SIZE_NOOP, 0).is_err());
-        assert!(shm.shared_memory_map.get(&KEY_ZERO_SIZE_NOOP).is_some());
+        assert!(shm.shared_memory_map.contains_key(&KEY_ZERO_SIZE_NOOP));
         shm.destroy_memory(KEY_ZERO_SIZE_NOOP);
     }
 

@@ -42,6 +42,7 @@ impl HakoMasterControllerImpl {
     }
 
     #[inline]
+    #[allow(clippy::mut_from_ref)]
     fn master(&self) -> &mut HakoMasterData {
         // SAFETY: segment lives for process lifetime; the master controller is
         // the sole owner of this segment.
@@ -74,9 +75,9 @@ impl MasterController for HakoMasterControllerImpl {
             }
         }
 
-        if next != HakoSimulationStateType::Running {
-            return false;
-        } else if !master.get_pdu_data().is_simulation_mode() {
+        if next != HakoSimulationStateType::Running
+            || !master.get_pdu_data().is_simulation_mode()
+        {
             return false;
         }
 
@@ -87,9 +88,9 @@ impl MasterController for HakoMasterControllerImpl {
         if world_time > prev_world_time {
             let timeset = master.ref_time_nolock();
             timeset.current = world_time;
-            return true;
+            true
         } else {
-            return false;
+            false
         }
     }
 

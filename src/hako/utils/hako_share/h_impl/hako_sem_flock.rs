@@ -380,7 +380,7 @@ fn inspect_locked(handle: &HakoFlockObject) -> MasterLockInspection {
     }
     result.unknown_cause = MasterLockUnknownCause::Corrupt;
     result.reason = "master lock transition was left incomplete".to_string();
-    return result;
+    result
 }
 
 // ============================================================================
@@ -434,7 +434,7 @@ fn initialize_new_flock() {
         flock.acquire().unwrap();
         for i in 0..HAKO_CONFIG_MAX_SEM {
             let value: i32 = if i == HAKO_SEM_INX_MASTER { 1 } else { 0 };
-            if !flock.write_bytes(i * mem::size_of::<i32>(), &(value as i32).to_ne_bytes()) {
+            if !flock.write_bytes(i * mem::size_of::<i32>(), &value.to_ne_bytes()) {
                 flock.release();
                 throw_lock_health(&MasterLockInspection {
                     counter: 0,
@@ -524,7 +524,7 @@ fn reset_asset_semaphores_for_clean_master_start() {
         {
             for index in HAKO_SEM_INX_ASSETS..HAKO_CONFIG_MAX_SEM {
                 let value: i32 = 0;
-                if !flock.write_bytes(index * mem::size_of::<i32>(), &(value as i32).to_ne_bytes()) {
+                if !flock.write_bytes(index * mem::size_of::<i32>(), &value.to_ne_bytes()) {
                     flock.release();
                     throw_lock_health(&MasterLockInspection {
                         counter: 0,
@@ -562,7 +562,7 @@ fn semaphore_down(index: usize) {
         let value = i32::from_ne_bytes(buf);
         if value > 0 {
             let new_value = value - 1;
-            flock.write_bytes(index * mem::size_of::<i32>(), &(new_value as i32).to_ne_bytes());
+            flock.write_bytes(index * mem::size_of::<i32>(), &new_value.to_ne_bytes());
             flock.release();
             return;
         }
@@ -580,7 +580,7 @@ fn semaphore_up(index: usize) {
     flock.read_bytes(index * mem::size_of::<i32>(), &mut buf);
     let value = i32::from_ne_bytes(buf);
     let new_value = value + 1;
-    flock.write_bytes(index * mem::size_of::<i32>(), &(new_value as i32).to_ne_bytes());
+    flock.write_bytes(index * mem::size_of::<i32>(), &new_value.to_ne_bytes());
     flock.release();
 }
 
@@ -901,20 +901,17 @@ pub fn master_unlock(sem_id: i32) {
 #[allow(non_snake_case)]
 pub fn inspect_master_lock(timeout_ms: u32, force_wait: bool) -> MasterLockInspection {
     let filepath = flock_path();
-    match hako_flock_open(&filepath) {
-        None => {
-            return MasterLockInspection {
-                counter: 0,
-                owner_pid: 0,
-                owner_start_token: 0,
-                generation: 0,
-                state: MasterLockState::Unlocked,
-                health: MasterLockHealth::Unknown,
-                unknown_cause: MasterLockUnknownCause::System,
-                reason: "flock.bin cannot be opened".to_string(),
-            };
-        }
-        Some(_) => {}
+    if hako_flock_open(&filepath).is_none() {
+        return MasterLockInspection {
+            counter: 0,
+            owner_pid: 0,
+            owner_start_token: 0,
+            generation: 0,
+            state: MasterLockState::Unlocked,
+            health: MasterLockHealth::Unknown,
+            unknown_cause: MasterLockUnknownCause::System,
+            reason: "flock.bin cannot be opened".to_string(),
+        };
     };
 
     let mut guard = flock_guard();

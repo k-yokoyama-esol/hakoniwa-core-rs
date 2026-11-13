@@ -64,10 +64,10 @@ mod tests {
     fn is_match_and_switch_equivalent() {
         // The Rust `matches!` above must be equivalent to the C++ switch.
         let handled = |state: State| -> bool {
-            match state {
-                State::Runnable | State::Stopping | State::Resetting => true,
-                _ => false,
-            }
+            matches!(
+                state,
+                State::Runnable | State::Stopping | State::Resetting
+            )
         };
         for state in State::VARIANTS {
             assert_eq!(sim_event_needs_handling(state), handled(state));

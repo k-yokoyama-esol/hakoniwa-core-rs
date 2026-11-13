@@ -37,6 +37,7 @@ impl HakoAssetControllerImpl {
     }
 
     #[inline]
+    #[allow(clippy::mut_from_ref)]
     fn master(&self) -> &mut HakoMasterData {
         // SAFETY: segment lives for process lifetime; the asset controller is
         // the sole owner of its own segment view.

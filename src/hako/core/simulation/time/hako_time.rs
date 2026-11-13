@@ -118,7 +118,7 @@ mod tests {
     fn steps_when_all_assets_within_window() {
         let mut w = TheWorld::new(1_000, 100);
         let asset_times = vec![1_000, 1_000];
-        let result = w.time_begins_to_move(&mut asset_times.clone().into_boxed_slice().as_mut());
+        let result = w.time_begins_to_move(asset_times.clone().into_boxed_slice().as_mut());
         assert_eq!(result, 100);
         assert_eq!(w.get_world_time_usec(), 100);
         assert_eq!(w.get_wait_time_usec(), 0);
@@ -129,7 +129,7 @@ mod tests {
         let mut w = TheWorld::new(1_000, 100);
         // One asset is at 0, world at 0. diff = 0, which is > -1000, so can step.
         let asset_times = vec![0];
-        assert_eq!(w.time_begins_to_move(&mut asset_times.clone().into_boxed_slice().as_mut()), 100);
+        assert_eq!(w.time_begins_to_move(asset_times.clone().into_boxed_slice().as_mut()), 100);
 
         // Now world is 100. Asset still 0. diff = 0 - 100 = -100 <= -1000? No.
         // So it can still step. Advance world until diff <= -1000.
@@ -139,15 +139,15 @@ mod tests {
         let times = vec![0];
         // Step 9 times: world goes 100..=900, asset 0. diff at world=900: 0-900=-900 > -1000 => steps.
         for _ in 0..9 {
-            w2.time_begins_to_move(&mut times.clone().into_boxed_slice().as_mut());
+            w2.time_begins_to_move(times.clone().into_boxed_slice().as_mut());
         }
         assert_eq!(w2.get_world_time_usec(), 900);
         // Step 10: world=1000, diff = 0-1000 = -1000 <= -1000 => cannot step, wait++.
-        let r = w2.time_begins_to_move(&mut times.clone().into_boxed_slice().as_mut());
+        let r = w2.time_begins_to_move(times.clone().into_boxed_slice().as_mut());
         assert_eq!(r, 1000); // world stepped
         assert_eq!(w2.get_wait_time_usec(), 0);
         // Step 11: world already 1000, diff = 0-1000 = -1000 <= -1000 => wait.
-        let r = w2.time_begins_to_move(&mut times.clone().into_boxed_slice().as_mut());
+        let r = w2.time_begins_to_move(times.clone().into_boxed_slice().as_mut());
         assert_eq!(r, 1000); // world unchanged
         assert_eq!(w2.get_wait_time_usec(), 100);
     }

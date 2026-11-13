@@ -45,7 +45,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let base = tmp.path().join("nested").join("logs");
         let dir = base.to_str().unwrap();
-        ensure_log_dir(&dir);
+        ensure_log_dir(dir);
         assert!(std::path::Path::new(&dir).is_dir(), "log dir should exist");
     }
 
@@ -54,9 +54,9 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let base = tmp.path().join("existing");
         let dir = base.to_str().unwrap();
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         // Must not error when the directory already exists.
-        ensure_log_dir(&dir);
+        ensure_log_dir(dir);
         assert!(std::path::Path::new(&dir).is_dir());
     }
 }

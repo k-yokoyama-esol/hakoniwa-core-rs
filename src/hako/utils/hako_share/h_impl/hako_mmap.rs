@@ -85,7 +85,7 @@ pub unsafe fn hako_mmap_create(filepath: &Path, size: usize) -> *mut HakoMmapObj
         fd,
         0,
     );
-    if mmap_addr == (libc::MAP_FAILED as *mut c_void) {
+    if std::ptr::eq(mmap_addr, libc::MAP_FAILED) {
         eprintln!("ERROR: mmap() failed for {}", filepath.display());
         libc::close(fd);
         return std::ptr::null_mut();
@@ -136,7 +136,7 @@ pub unsafe fn hako_mmap_open(filepath: &Path) -> *mut HakoMmapObjectType {
         fd,
         0,
     );
-    if mmap_addr == (libc::MAP_FAILED as *mut c_void) {
+    if std::ptr::eq(mmap_addr, libc::MAP_FAILED) {
         eprintln!("ERROR: mmap() failed for {}", filepath.display());
         libc::close(fd);
         return std::ptr::null_mut();
@@ -167,7 +167,7 @@ pub unsafe fn hako_mmap_close(handle: *mut HakoMmapObjectType) {
     }
     let addr = (*handle).mmap_addr;
     let obj = (*handle).obj;
-    if addr != std::ptr::null_mut() && addr != (libc::MAP_FAILED as *mut c_void) {
+    if !addr.is_null() && !std::ptr::eq(addr, libc::MAP_FAILED) {
         libc::munmap(addr, size_of_handle(obj));
     }
     if let Some(fd) = handle_fd(obj) {

@@ -172,7 +172,7 @@ impl HakoFlockObject {
     pub fn write_int(&self, index: usize, value: i32) {
         let offset = (index * std::mem::size_of::<i32>()) as i64;
         let value_bytes = value.to_ne_bytes();
-        let ret = unsafe { pwrite(self.fd, &value_bytes as *const _ as *const c_void, value_bytes.len() as usize, offset) };
+        let ret = unsafe { pwrite(self.fd, &value_bytes as *const _ as *const c_void, value_bytes.len(), offset) };
         if let Err(err) = Errno::result(ret) {
             eprintln!("ERROR: hako_flock_write() error={:?}", err);
         }
@@ -184,7 +184,7 @@ impl HakoFlockObject {
     pub fn read_int(&self, index: usize) -> Option<i32> {
         let offset = (index * std::mem::size_of::<i32>()) as i64;
         let mut buf = [0u8; std::mem::size_of::<i32>()];
-        let ret = unsafe { pread(self.fd, &mut buf as *mut _ as *mut c_void, buf.len() as usize, offset) };
+        let ret = unsafe { pread(self.fd, &mut buf as *mut _ as *mut c_void, buf.len(), offset) };
         if Errno::result(ret).is_err() {
             return None;
         }
@@ -195,7 +195,7 @@ impl HakoFlockObject {
     ///
     /// Mirrors the C++ `hako_flock_write_bytes`.
     pub fn write_bytes(&self, offset: usize, data: &[u8]) -> bool {
-        let bytes_written = unsafe { pwrite(self.fd, data as *const _ as *const c_void, data.len() as usize, offset as i64) };
+        let bytes_written = unsafe { pwrite(self.fd, data as *const _ as *const c_void, data.len(), offset as i64) };
         Errno::result(bytes_written).map(|w| w as usize == data.len()).unwrap_or(false)
     }
 
@@ -204,7 +204,7 @@ impl HakoFlockObject {
     ///
     /// Mirrors the C++ `hako_flock_read_bytes`.
     pub fn read_bytes(&self, offset: usize, data: &mut [u8]) -> bool {
-        let bytes_read = unsafe { pread(self.fd, data as *mut _ as *mut c_void, data.len() as usize, offset as i64) };
+        let bytes_read = unsafe { pread(self.fd, data as *mut _ as *mut c_void, data.len(), offset as i64) };
         Errno::result(bytes_read).map(|r| r as usize == data.len()).unwrap_or(false)
     }
 
@@ -336,7 +336,7 @@ mod tests {
     fn create_allocates_file() {
         let flock_obj = create(&tmp_path("create")).expect("flock file should be created");
         assert!(flock_obj.created());
-        assert_eq!(flock_obj.size(), 4 * HAKO_CONFIG_MAX_SEM as usize);
+        assert_eq!(flock_obj.size(), 4 * HAKO_CONFIG_MAX_SEM);
     }
 
     #[test]
@@ -362,7 +362,7 @@ mod tests {
         create(&path).expect("flock file should be created");
         let flock_obj = open(&path).expect("existing flock file should be opened");
         assert!(!flock_obj.created());
-        assert_eq!(flock_obj.size(), 4 * HAKO_CONFIG_MAX_SEM as usize);
+        assert_eq!(flock_obj.size(), 4 * HAKO_CONFIG_MAX_SEM);
     }
 
     #[test]

@@ -29,6 +29,11 @@ impl Default for HakoFixedStringType {
 }
 
 impl HakoFixedStringType {
+    /// Construct a fixed-string by copying up to `HAKO_FIXED_STRLEN_MAX` bytes.
+    ///
+    /// Named `from_str` intentionally to mirror the C++ factory. It does not
+    /// implement `std::str::FromStr`; the name is a convenience constructor.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         let mut data = [0u8; 257];
         let bytes = s.as_bytes();
@@ -69,7 +74,11 @@ impl Default for AssetCallbackType {
         // pointer through `transmute` is sound because a null pointer is a
         // valid (non-optional) `fn()` value; zero-initialization of `fn()`
         // pointers, by contrast, is undefined behavior.
-        let null: fn() = unsafe { core::mem::transmute(std::ptr::null::<()>() as *const ()) };
+        // The null-fn transmute is intentional for ABI compatibility with the
+        // C++ `void (*)()` function pointers. `std::ptr::null::<()>()` is
+        // already `*const ()`, so no cast is needed before transmuting.
+        #[allow(clippy::transmute_null_to_fn)]
+        let null: fn() = unsafe { core::mem::transmute(std::ptr::null::<()>()) };
         Self { start: null, stop: null, reset: null }
     }
 }

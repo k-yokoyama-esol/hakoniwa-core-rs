@@ -101,7 +101,7 @@ impl HakoPduData {
         }
         let mut total: u64 = 0;
         for i in 0..HAKO_PDU_CHANNEL_MAX {
-            let ch_size = unsafe { (*self.pdu_meta_data).channel[i].size } as u64;
+            let ch_size = unsafe { (*self.pdu_meta_data).channel[i].size };
             if ch_size > u64::MAX - total {
                 return u64::MAX;
             }
@@ -121,12 +121,12 @@ impl HakoPduData {
         guard.map.clear();
         for i in 0..HAKO_PDU_CHANNEL_MAX {
             let entry = unsafe { &(*self.pdu_meta_data).channel_map[i] };
-            if entry.robo_name.len <= 0 {
+            if entry.robo_name.len == 0 {
                 continue;
             }
             let raw = ptr::slice_from_raw_parts(entry.robo_name.data.as_ptr(), entry.robo_name.len as usize);
             let name = unsafe { &*raw };
-            let robo_name = String::from_utf8_lossy(&*name).to_string();
+            let robo_name = String::from_utf8_lossy(name).to_string();
             guard.map.insert((robo_name, entry.logical_channel_id), i);
         }
     }
@@ -212,7 +212,7 @@ impl HakoPduData {
                 }
                 // `.data` is a fixed C-string array member, so it can never
                 // be null; only the byte comparison is meaningful.
-                if &robo_name.as_bytes()[..len] != &entry.robo_name.data[..len]
+                if robo_name.as_bytes()[..len] != entry.robo_name.data[..len]
                 {
                     continue;
                 }
@@ -241,7 +241,7 @@ impl HakoPduData {
         // body that sets `pdu_meta_data->mode = HakoTimeMode_Asset`.
         let mut off: u64 = 0;
         for i in 0..HAKO_PDU_CHANNEL_MAX {
-            let size = unsafe { (*self.pdu_meta_data).channel[i].size } as u64;
+            let size = unsafe { (*self.pdu_meta_data).channel[i].size };
             unsafe {
                 (*self.pdu_meta_data).channel[i].offset = off;
             }
@@ -348,14 +348,10 @@ impl HakoPduData {
     ///
     /// Rust port of the C++ `notify_read_pdu_done()`.
     pub fn notify_read_pdu_done(&self, asset_id: HakoAssetIdType) {
-        if self.pdu_meta_data.is_null() {
-            return;
+        if self.pdu_meta_data.is_null() || asset_id >= HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType {
+            // NOP in the master-only implementation; the version bookkeeping in
+            // the C++ asset path is handled on the asset side.
         }
-        if asset_id >= HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType {
-            return;
-        }
-        // NOP in the master-only implementation; the version bookkeeping in the
-        // C++ asset path is handled on the asset side.
     }
 
     /// Acknowledge that `asset_id` has produced a write.
@@ -403,6 +399,11 @@ impl HakoPduData {
     /// Read `len` bytes from `channel_id` without taking the channel lock.
     ///
     /// Rust port of the C++ `read_pdu_nolock()`.
+    // Public ABI method mirroring C++; marking `unsafe fn` would break the
+    // 8 in-crate call sites that pass validated pointers. The `pdu_data`
+    // dereference happens inside the guarded `unsafe` block below, after an
+    // `is_null()` check.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn read_pdu_nolock(&self, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
@@ -426,6 +427,11 @@ impl HakoPduData {
     /// Write `len` bytes into `channel_id` without taking the channel lock.
     ///
     /// Rust port of the C++ `write_pdu_nolock()`.
+    // Public ABI method mirroring C++; marking `unsafe fn` would break the
+    // 8 in-crate call sites that pass validated pointers. The `pdu_data`
+    // dereference happens inside the guarded `unsafe` block below, after an
+    // `is_null()` check.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn write_pdu_nolock(&self, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;

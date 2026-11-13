@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 thread_local! {
-    static WAIT_ENABLED: AtomicBool = AtomicBool::new(false);
+    static WAIT_ENABLED: AtomicBool = const { AtomicBool::new(false) };
     static WAIT_OPTIONS: RefCell<HakoFlockWaitOptions> = RefCell::new(HakoFlockWaitOptions::default());
 }
 
@@ -95,7 +95,7 @@ pub struct HakoFlockWaitScope {
 
 impl HakoFlockWaitScope {
     pub fn new(options: HakoFlockWaitOptions) -> Self {
-        let previous_options = WAIT_OPTIONS.with(|cell| cell.borrow().clone());
+        let previous_options = WAIT_OPTIONS.with(|cell| *cell.borrow());
         let had_previous = WAIT_ENABLED.with(|cell| cell.swap(true, Ordering::Relaxed));
         WAIT_OPTIONS.with(|cell| *cell.borrow_mut() = options);
         Self { had_previous, previous_options }
@@ -138,7 +138,7 @@ pub fn hako_flock_wait_checkpoint(started_at_ms: u64) -> Result<(), HakoFlockWai
         return Ok(());
     }
 
-    let options = WAIT_OPTIONS.with(|cell| cell.borrow().clone());
+    let options = WAIT_OPTIONS.with(|cell| *cell.borrow());
 
     if let Some(interrupted) = options.interrupted {
         // SAFETY: the pointer is borrowed from the caller and guaranteed valid
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn nesting_restores_previous_options() {
-        let inner_scope = HakoFlockWaitScope::new(HakoFlockWaitOptions {
+        let _inner_scope = HakoFlockWaitScope::new(HakoFlockWaitOptions {
             timeout_ms: 5000,
             interrupted: None,
         });

@@ -326,12 +326,11 @@ impl HakoMasterData {
     ///
     /// Mirrors the C++ `update_asset_time()`.
     pub fn update_asset_time(&mut self, id: HakoAssetIdType) {
-        if (0..HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType).contains(&id) {
-            if unsafe { (*self.master_datap).assets[id as usize].asset_type } != HakoAssetType::Unknown
-            {
-                unsafe {
-                    (*self.master_datap).assets_ev[id as usize].update_time = hako_get_clock();
-                }
+        if (0..HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType).contains(&id)
+            && unsafe { (*self.master_datap).assets[id as usize].asset_type } != HakoAssetType::Unknown
+        {
+            unsafe {
+                (*self.master_datap).assets_ev[id as usize].update_time = hako_get_clock();
             }
         }
     }
@@ -388,11 +387,11 @@ impl HakoMasterData {
         let pid = HakoContext::new().get_pid() as u32;
         let mut id: HakoAssetIdType = -1;
         for i in 0..HAKO_DATA_MAX_ASSET_NUM {
-            if unsafe { (*self.master_datap).assets[i].asset_type } != HakoAssetType::Unknown {
-                if unsafe { (*self.master_datap).assets_ev[i].pid } == pid {
-                    id = i as HakoAssetIdType;
-                    break;
-                }
+            if unsafe { (*self.master_datap).assets[i].asset_type } != HakoAssetType::Unknown
+                && unsafe { (*self.master_datap).assets_ev[i].pid } == pid
+            {
+                id = i as HakoAssetIdType;
+                break;
             }
         }
         id

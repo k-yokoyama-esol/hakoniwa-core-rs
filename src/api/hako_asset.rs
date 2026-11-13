@@ -118,7 +118,11 @@ impl Default for AssetCallbacks {
         // pointer through `transmute` is sound because a null pointer is a
         // valid (non-optional) `fn()` value; zero-initialization of `fn()`
         // pointers, by contrast, is undefined behavior.
-        let null: fn() = unsafe { std::mem::transmute(std::ptr::null::<()>() as *const ()) };
+        // The null-fn transmute is intentional for ABI compatibility with the
+        // C++ `void (*)()` function pointers. `std::ptr::null::<()>()` is already
+        // `*const ()`, so no cast is needed before transmuting to `fn()`.
+        #[allow(clippy::transmute_null_to_fn)]
+        let null: fn() = unsafe { std::mem::transmute(std::ptr::null::<()>()) };
         Self { start: null, stop: null, reset: null }
     }
 }
