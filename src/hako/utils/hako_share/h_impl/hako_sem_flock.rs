@@ -195,23 +195,29 @@ fn flock_path() -> String {
     format!("{}/flock.bin", core_mmap_path.trim_end_matches('/'))
 }
 
-/// A thread-local flock handle guarded by a process-wide mutex.
+/// The flock handle guarded by [`LOCK_STATE`].
 ///
-/// Mirrors the C++ `flock_handle` thread_local pointer and `local_mutex`.
+/// Mirrors the C++ `flock_handle` thread_local pointer.
 static LOCK_STATE: std::sync::Mutex<Option<HakoFlockObject>> = std::sync::Mutex::new(None);
 
-fn ensure_flock_loaded() {
-    {
-        let guard = LOCK_STATE.lock().unwrap();
-        if guard.is_some() {
-            return;
-        }
-    }
-    let path = flock_path();
+/// Returns a guard over the flock, opening the handle on first use.
+///
+/// The handle is (re)loaded inside a single critical section that holds
+/// [`LOCK_STATE`] for the whole call and then hands the guard out. Because
+/// callers keep that `MutexGuard<'static>` open across the flock operations
+/// below (`flock.acquire()`, `read_bytes`, …), no other thread can acquire
+/// `LOCK_STATE` in the meantime. That closes the TOCTOU window that made the
+/// mmap tests fail ~1 in 3 runs: previously `ensure_flock_loaded()` released
+/// `LOCK_STATE` and `flock_guard()` re-acquired it, so a concurrent
+/// `create()`/`destroy()` could reset `LOCK_STATE` to `None` between those two
+/// steps, handing a `None` guard back to a caller that then hit
+/// `expect("flock loaded")`.
+fn flock_guard() -> std::sync::MutexGuard<'static, Option<HakoFlockObject>> {
     let mut guard = LOCK_STATE.lock().unwrap();
     if guard.is_some() {
-        return;
+        return guard;
     }
+    let path = flock_path();
     match hako_flock_open(&path) {
         Some(handle) => {
             *guard = Some(handle);
@@ -220,11 +226,7 @@ fn ensure_flock_loaded() {
             hako_flock_throw(&format!("unable to open flock file at {}", path));
         }
     }
-}
-
-fn flock_guard() -> std::sync::MutexGuard<'static, Option<HakoFlockObject>> {
-    ensure_flock_loaded();
-    LOCK_STATE.lock().unwrap()
+    guard
 }
 
 /// Fail-stop: log to stderr and abort, matching the C++ `[[noreturn]]`
@@ -549,7 +551,6 @@ fn reset_asset_semaphores_for_clean_master_start() {
 
 fn semaphore_down(index: usize) {
     let started_at_ms = hako_flock_wait_now_ms();
-    ensure_flock_loaded();
     loop {
         if let Err(_err) = hako_flock_wait_checkpoint(started_at_ms) {
             hako_flock_throw(&format!("semaphore_down timed out on index {}", index));
@@ -572,7 +573,6 @@ fn semaphore_down(index: usize) {
 }
 
 fn semaphore_up(index: usize) {
-    ensure_flock_loaded();
     let mut guard = flock_guard();
     let flock = guard.as_mut().expect("flock loaded");
     flock.acquire().unwrap();
@@ -677,7 +677,6 @@ pub fn master_lock(sem_id: i32) {
         }
     };
     let started_at_ms = hako_flock_wait_now_ms();
-    ensure_flock_loaded();
     loop {
         if let Err(_err) = hako_flock_wait_checkpoint(started_at_ms) {
             // Bounded wait elapsed — bail out gracefully.
@@ -798,7 +797,6 @@ pub fn master_unlock(sem_id: i32) {
             });
         }
     };
-    ensure_flock_loaded();
     let mut guard = flock_guard();
     let flock = guard.as_mut().expect("flock loaded");
     flock.acquire().unwrap();
