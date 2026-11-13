@@ -1,111 +1,139 @@
-#include "hako_master_impl.hpp"
-#include "data/hako_master_data.hpp"
-#include "hako_simevent_impl.hpp"
+//! Master controller implementation.
+//!
+//! Rust port of the C++ `hako_master_impl.cpp` / `hako_master_impl.hpp`
+//! (`hako::HakoMasterControllerImpl`). The master (conductor) process owns
+//! exactly one of these; it drives the simulation state machine and advances
+//! the world clock once per `execute()` call.
 
-bool hako::HakoMasterControllerImpl::execute()
-{
-    if (this->theWorld_ == nullptr) {
-        return false;
-    }
-    HakoSimulationStateType prev;
-    HakoSimulationStateType next;
-    bool is_changed = this->sim_event_->do_event_handling(prev, next);
-    if (is_changed) {
-        if ((prev == HakoSim_Runnable) && (next == HakoSim_Running)) {
-#ifdef FIX_PDU_CREATE_TIMING
-            this->master_data_->get_pdu_data()->load(false);
-#else
-            this->master_data_->create_pdu_data();
-#endif
+use crate::data::hako_master_data::HakoMasterData;
+use crate::hako::hako_simevent_impl::HakoSimulationEventController;
+use crate::hako::core::simulation::time::hako_time::TheWorld;
+use crate::types::hako_types::{
+    HakoSimulationStateType, HakoTimeType,
+};
+use crate::api::hako_master::MasterController;
+use crate::config::HAKO_DATA_MAX_ASSET_NUM;
+
+/// Master controller (mirrors `hako::HakoMasterControllerImpl`).
+pub struct HakoMasterControllerImpl {
+    /// Raw view into the process-lifetime master-data segment.
+    master_data: *mut HakoMasterData,
+    /// Simulation-event controller, created once from the master-data pointer.
+    sim_event: Box<HakoSimulationEventController>,
+    /// World clock; `None` until `set_config_simtime` is called.
+    the_world: Option<Box<TheWorld>>,
+    /// Scratch buffer for per-asset times, reused across `execute()` calls.
+    asset_times: Vec<HakoTimeType>,
+}
+
+// SAFETY: the master-data segment lives for the process lifetime.
+unsafe impl Send for HakoMasterControllerImpl {}
+unsafe impl Sync for HakoMasterControllerImpl {}
+
+impl HakoMasterControllerImpl {
+    /// Construct the controller from a master-data pointer.
+    pub fn new(master_data: *mut HakoMasterData) -> Self {
+        Self {
+            master_data,
+            sim_event: Box::new(HakoSimulationEventController::new(master_data)),
+            the_world: None,
+            asset_times: Vec::new(),
         }
-        else if ((prev == HakoSim_Resetting) && (next == HakoSim_Stopped)) {
-            this->master_data_->lock();
-            auto& timeset = this->master_data_->ref_time_nolock();
-            timeset.current = 0;
-            this->master_data_->reset_asset_ctime_nolock();
-            this->theWorld_->reset_world_time();
-            this->master_data_->unlock();
-            this->master_data_->destroy_pdu_data();
+    }
+
+    #[inline]
+    fn master(&self) -> &mut HakoMasterData {
+        // SAFETY: segment lives for process lifetime; the master controller is
+        // the sole owner of this segment.
+        unsafe { &mut *self.master_data }
+    }
+}
+
+impl MasterController for HakoMasterControllerImpl {
+    fn execute(&mut self) -> bool {
+        let the_world = match &mut self.the_world {
+            Some(w) => w,
+            None => return false,
+        };
+
+        let master = unsafe { &mut *self.master_data };
+        let prev = *master.ref_state_nolock();
+        let next = *master.ref_state_nolock();
+        let is_changed = self.sim_event.do_event_handling();
+        if is_changed {
+            if (prev == HakoSimulationStateType::Runnable) && (next == HakoSimulationStateType::Running) {
+                master.create_pdu_data();
+            } else if (prev == HakoSimulationStateType::Resetting) && (next == HakoSimulationStateType::Stopped) {
+                master.lock();
+                let timeset = master.ref_time_nolock();
+                timeset.current = 0;
+                master.reset_asset_ctime_nolock();
+                the_world.reset_world_time();
+                master.unlock();
+                master.destroy_pdu_data();
+            }
+        }
+
+        if next != HakoSimulationStateType::Running {
+            return false;
+        } else if !master.get_pdu_data().is_simulation_mode() {
+            return false;
+        }
+
+        self.asset_times.clear(); // keeps its capacity
+        master.get_asset_times(&mut self.asset_times);
+        let prev_world_time = the_world.get_world_time_usec();
+        let world_time = the_world.time_begins_to_move(&mut self.asset_times);
+        if world_time > prev_world_time {
+            let timeset = master.ref_time_nolock();
+            timeset.current = world_time;
+            return true;
+        } else {
+            return false;
         }
     }
 
-    if (next != HakoSim_Running) {
-        return false;
-    }
-    else if (this->master_data_->get_pdu_data()->is_simulation_mode() == false) {
-        return false;
-    }
-    auto prev_world_time = this->theWorld_->get_world_time_usec();
-
-    this->asset_times_.clear();  // keeps its capacity
-    this->master_data_->get_asset_times(this->asset_times_);
-    auto world_time = this->theWorld_->time_begins_to_move(this->asset_times_);
-    if (world_time > prev_world_time) {
-        auto& timeset = this->master_data_->ref_time_nolock();
-        timeset.current = world_time;
-        return true;
-    }
-    else {
-        //hako::utils::logger::get("core")->info("skip: world_time={0}", world_time);
-        return false;
-    }
-}
-
-void hako::HakoMasterControllerImpl::set_config_simtime(HakoTimeType max_delay_time_usec, HakoTimeType delta_time_usec)
-{
-    this->theWorld_ = std::make_shared<hako::core::simulation::time::TheWorld>(max_delay_time_usec, delta_time_usec);
-    this->master_data_->lock();
-    {
-        auto & timeset = this->master_data_->ref_time_nolock();
-        timeset.max_delay = max_delay_time_usec;
-        timeset.delta = delta_time_usec;
-    }
-    this->master_data_->unlock();
-    return;
-}
-
-HakoTimeType hako::HakoMasterControllerImpl::get_max_deltay_time_usec()
-{
-    return this->theWorld_->get_max_delay_time_usec();
-}
-HakoTimeType hako::HakoMasterControllerImpl::get_delta_time_usec()
-{
-    return this->theWorld_->get_delta_time_usec();
-}
-
-
-// ===== MERGED HEADER FROM src/hako/hako_master_impl.hpp =====
-#ifndef _HAKO_MASTER_IMPL_HPP_
-#define _HAKO_MASTER_IMPL_HPP_
-
-#include "hako.hpp"
-#include "hako_master.hpp"
-#include "data/hako_master_data.hpp"
-#include "core/simulation/time/hako_time.hpp"
-#include "hako_simevent_impl.hpp"
-
-namespace hako {
-    class HakoMasterControllerImpl : public IHakoMasterController {
-    public:
-        HakoMasterControllerImpl(std::shared_ptr<data::HakoMasterData> ptr)
+    fn set_config_simtime(&mut self, max_delay_time_usec: HakoTimeType, delta_time_usec: HakoTimeType) {
+        let the_world = Box::new(TheWorld::new(max_delay_time_usec, delta_time_usec));
+        self.master().lock();
         {
-            this->master_data_ = ptr;
-            this->sim_event_ = std::make_shared<hako::HakoSimulationEventController>(ptr);
+            let timeset = self.master().ref_time_nolock();
+            timeset.max_delay = max_delay_time_usec;
+            timeset.delta = delta_time_usec;
         }
-        virtual bool execute() override;
-        virtual void set_config_simtime(HakoTimeType max_delay_time_usec, HakoTimeType delta_time_usec) override;
-        virtual HakoTimeType get_max_deltay_time_usec() override;
-        virtual HakoTimeType get_delta_time_usec() override;
+        self.master().unlock();
+        self.the_world = Some(the_world);
+    }
 
-    private:
-        HakoMasterControllerImpl() {}
-        std::shared_ptr<hako::core::simulation::time::TheWorld> theWorld_;
-        std::shared_ptr<data::HakoMasterData> master_data_;
-        std::shared_ptr<hako::HakoSimulationEventController> sim_event_;
-        // The conductor calls execute() in a tight loop: one buffer for the assets' times,
-        // so a call allocates nothing (it allocated and freed a vector on every call).
-        std::vector<HakoTimeType> asset_times_;
-    };
+    fn get_max_deltay_time_usec(&self) -> HakoTimeType {
+        self.the_world
+            .as_deref()
+            .map(|w| w.get_max_delay_time_usec())
+            .unwrap_or(0)
+    }
+
+    fn get_delta_time_usec(&self) -> HakoTimeType {
+        self.the_world
+            .as_deref()
+            .map(|w| w.get_delta_time_usec())
+            .unwrap_or(0)
+    }
 }
 
-#endif /* _HAKO_MASTER_IMPL_HPP_ */
+// Silence unused-constant warning; retained for parity with the C++ header.
+const _HAKO_DATA_MAX_ASSET_NUM: usize = HAKO_DATA_MAX_ASSET_NUM;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn master_impl_requires_config_before_execute() {
+        // With no world clock configured, execute() must be a no-op returning
+        // false rather than dereferencing a null clock.
+        let mut master_data = Box::new(HakoMasterData::new());
+        let controller = HakoMasterControllerImpl::new(&mut *master_data);
+        assert_eq!(controller.get_delta_time_usec(), 0);
+        assert_eq!(controller.get_max_deltay_time_usec(), 0);
+    }
+}

@@ -9,6 +9,9 @@
 //!  * `HakoInternalRpc` — the per-asset RPC object that owns a proxy thread
 //!    delivering those events when the asset lives in a different process.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use crate::data::hako_master_data::HakoMasterData;
 use crate::hako::core::context::hako_context::HakoContext;
 use crate::hako::log::add as hako_log;
@@ -16,6 +19,23 @@ use crate::hako::utils::hako_share::h_impl::hako_sem_flock;
 use crate::hako::utils::hako_string::hako_fixed2string;
 use crate::types::hako_types::HakoAssetIdType;
 use crate::data::hako_base_data::HakoAssetEventType;
+
+/// Wrapper around the raw master-data pointer so it can be moved into the
+/// asset proxy thread. The master-data segment lives for the lifetime of the
+/// process, so shipping the pointer across the thread boundary is sound as
+/// long as callers follow the C++ contract: join the proxy thread before the
+/// owning `HakoInternalRpc` (and thus the pointer) is dropped.
+struct MasterDataPtr(*mut HakoMasterData);
+unsafe impl Send for MasterDataPtr {}
+
+/// Return whether a `u32` master-data pid belongs to the current process.
+///
+/// The pid fields in the shared master-data layout are `u32` (ABI), while
+/// [`HakoContext::is_same_pid`] compares against a `PidType` (`i32`). This
+/// adapter converts and forwards the comparison.
+fn is_same_process(pid: u32) -> bool {
+    HakoContext::new().is_same_pid(pid as i32)
+}
 
 pub fn notify(master_data: *mut HakoMasterData, asset_id: HakoAssetIdType, event_id: HakoAssetEventType) {
     if master_data.is_null() {
@@ -106,6 +126,116 @@ pub fn notify(master_data: *mut HakoMasterData, asset_id: HakoAssetIdType, event
                 "notify",
                 &format!("asset_id={} not found", asset_id),
             );
+        }
+    }
+}
+
+/// Per-asset RPC controller (mirrors the C++ `IHakoInternalRpc`).
+///
+/// Owns the map of asset-event -> callback used to dispatch lifecycle events
+/// to an in-process asset, and (for assets in another process) a proxy thread
+/// that polls the master-data event slot and calls the matching callback.
+pub struct HakoInternalRpc {
+    /// Map of HAKO_CONFIG asset event ids to their registered callbacks.
+    map_: Mutex<HashMap<HakoAssetEventType, fn()>>,
+    /// Id of the owning asset.
+    asset_id_: HakoAssetIdType,
+    /// Raw pointer to the shared master data segment.
+    master_data_: *mut HakoMasterData,
+    /// Handle to the proxy thread, present only for cross-process assets.
+    proxy_thread_: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HakoInternalRpc {
+    /// Create a new RPC controller for `asset_id` backed by `master_data`.
+    pub fn new(asset_id_: HakoAssetIdType, master_data_: *mut HakoMasterData) -> Self {
+        HakoInternalRpc {
+            map_: Mutex::new(HashMap::new()),
+            asset_id_,
+            master_data_,
+            proxy_thread_: None,
+        }
+    }
+
+    /// Register the callback invoked for a given HAKO_CONFIG asset event.
+    ///
+    /// Mirrors `IHakoInternalRpc::register_callback`. Cross-process assets
+    /// additionally take the asset semaphore down so the proxy thread can poll
+    /// the shared event slot.
+    pub fn register_callback(&mut self, event_id: HakoAssetEventType, callback: fn()) {
+        // C++ passes a raw void(*)() pointer; a null callback is a null
+        // function pointer (usize 0).
+        if (callback as usize) == 0 {
+            return;
+        }
+
+        if self.master_data_.is_null() {
+            return;
+        }
+
+        // Cross-process assets live in a different segment; acquire the asset
+        // semaphore so the proxy thread can read the event slot.
+        if !is_same_process(unsafe { (*self.master_data_).get_master_pid() }) {
+            let semid = unsafe { (*self.master_data_).get_semid() };
+            hako_sem_flock::asset_down(semid, self.asset_id_);
+        }
+
+        self.map_.lock().unwrap().insert(event_id, callback);
+    }
+
+    /// Start delivering events.
+    ///
+    /// No-op for in-process assets (the dispatcher calls callbacks directly);
+    /// spawns a proxy thread for cross-process assets.
+    pub fn start(&mut self) {
+        if !is_same_process(unsafe { (*self.master_data_).get_master_pid() }) {
+            let data = MasterDataPtr(self.master_data_);
+            let map = self.map_.lock().unwrap().clone();
+            let asset_id = self.asset_id_;
+            self.proxy_thread_ = Some(std::thread::spawn(move || {
+                HakoInternalRpc::proxy_thread(data, map, asset_id);
+            }));
+        }
+    }
+
+    /// Stop delivering events.
+    ///
+    /// For cross-process assets, releases the asset semaphore and joins the
+    /// proxy thread.
+    pub fn stop(&mut self) {
+        if !is_same_process(unsafe { (*self.master_data_).get_master_pid() }) {
+            let semid = unsafe { (*self.master_data_).get_semid() };
+            hako_sem_flock::asset_up(semid, self.asset_id_);
+            if let Some(handle) = self.proxy_thread_.take() {
+                let _ = handle.join();
+            }
+        }
+        self.map_.lock().unwrap().clear();
+    }
+
+    /// The proxy-thread entrypoint for cross-process assets.
+    ///
+    /// Loops: acquire the asset semaphore, read the shared event slot, and
+    /// invoke the registered callback for the observed event.
+    fn proxy_thread(data: MasterDataPtr, map: HashMap<HakoAssetEventType, fn()>, asset_id: HakoAssetIdType) {
+        let master_data: *mut HakoMasterData = data.0;
+        let semid = unsafe { (*master_data).get_semid() };
+
+        loop {
+            hako_sem_flock::asset_down(semid, asset_id);
+
+            let ev = unsafe { (*master_data).get_asset_event_nolock(asset_id) };
+            match ev.map(|e| e.event) {
+                Some(HakoAssetEventType::Start)
+                | Some(HakoAssetEventType::Stop)
+                | Some(HakoAssetEventType::Reset) => {
+                    let cb = map.get(&ev.unwrap().event).copied();
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }

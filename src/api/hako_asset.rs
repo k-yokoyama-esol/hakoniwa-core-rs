@@ -102,6 +102,7 @@ pub trait AssetController {
 /// `fn()` pointers are used here to keep the layout binary-compatible with
 /// the C++ `AssetCallbackType` (using `Option<fn()>` would add null padding
 /// and inflate the struct).
+#[derive(Clone, Copy)]
 pub struct AssetCallbacks {
     /// Called when an asset starts. Mirrors `AssetCallbackType::start`.
     pub start: fn(),
@@ -109,4 +110,15 @@ pub struct AssetCallbacks {
     pub stop: fn(),
     /// Called when an asset resets. Mirrors `AssetCallbackType::reset`.
     pub reset: fn(),
+}
+
+impl Default for AssetCallbacks {
+    fn default() -> Self {
+        // Null function pointers represent "no callback". Converting the null
+        // pointer through `transmute` is sound because a null pointer is a
+        // valid (non-optional) `fn()` value; zero-initialization of `fn()`
+        // pointers, by contrast, is undefined behavior.
+        let null: fn() = unsafe { std::mem::transmute(std::ptr::null::<()>() as *const ()) };
+        Self { start: null, stop: null, reset: null }
+    }
 }

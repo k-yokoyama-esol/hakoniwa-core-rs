@@ -45,6 +45,29 @@ pub enum HakoAssetEventType {
     Count = 5,
 }
 
+impl From<HakoAssetEventType> for crate::types::hako_types::HakoSimulationAssetEventType {
+    fn from(event: HakoAssetEventType) -> Self {
+        match event {
+            HakoAssetEventType::None => crate::types::hako_types::HakoSimulationAssetEventType::None,
+            HakoAssetEventType::Start => crate::types::hako_types::HakoSimulationAssetEventType::Start,
+            HakoAssetEventType::Stop => crate::types::hako_types::HakoSimulationAssetEventType::Stop,
+            HakoAssetEventType::Reset => crate::types::hako_types::HakoSimulationAssetEventType::Reset,
+            HakoAssetEventType::Error => crate::types::hako_types::HakoSimulationAssetEventType::Error,
+            HakoAssetEventType::Count => crate::types::hako_types::HakoSimulationAssetEventType::Count,
+        }
+    }
+}
+
+impl From<crate::api::hako_asset::AssetCallbacks> for crate::types::hako_types::AssetCallbackType {
+    fn from(cb: crate::api::hako_asset::AssetCallbacks) -> Self {
+        Self {
+            start: cb.start,
+            stop: cb.stop,
+            reset: cb.reset,
+        }
+    }
+}
+
 /// Asset event entry for simulation state tracking
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

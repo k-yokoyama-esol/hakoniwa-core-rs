@@ -149,7 +149,24 @@ pub struct HakoMasterData {
     is_master_locked: bool,
 }
 
+// SAFETY: the master-data segment is mapped once per process and stays mapped
+// for the whole process lifetime (the C++ port uses a leaked `static
+// std::shared_ptr`). Concurrent mutation by the multiple controllers is
+// serialized by the master lock, so exposing `HakoMasterData` across threads
+// is sound. We therefore blanket it `Send + Sync`.
+unsafe impl Send for HakoMasterData {}
+unsafe impl Sync for HakoMasterData {}
+
 impl HakoMasterData {
+    /// Return a pointer to this `HakoMasterData` wrapper for use by the
+    /// process-lifetime controller factories.
+    ///
+    /// Mirrors the C++ `hako::data::HakoMasterData*` accessor. The controllers
+    /// store the resulting `*mut HakoMasterData` and deref it via `&mut *ptr`,
+    /// which is sound because the owning `Box` lives for the process lifetime.
+    pub fn as_ptr(&self) -> *mut Self {
+        self as *const Self as *mut Self
+    }
     /// Construct a master-data handle, defaulting to `shm`-type segment.
     pub fn new() -> Self {
         Self {
@@ -543,6 +560,12 @@ impl HakoMasterData {
         self.pdu.as_ref().expect("HakoMasterData: pdu view not attached")
     }
 
+    /// Mutably views the PDU region, for callers that mutate it (e.g.
+    /// `create_local_channel`).
+    pub fn get_pdu_data_mut(&mut self) -> &mut HakoPduData {
+        self.pdu.as_mut().expect("HakoMasterData: pdu view not attached")
+    }
+
     /// Reset the PDU region (clear channels / maps).
     ///
     /// Mirrors the C++ `destroy_pdu_data()` without releasing the segment.
@@ -615,6 +638,23 @@ impl HakoMasterData {
             let len = entry.iter().position(|&b| b == 0).unwrap_or(HAKO_LOGGER_ENTRYSIZE);
             let s = std::str::from_utf8(&entry[..len]).unwrap_or_default();
             println!("{s}");
+        }
+    }
+    /// Print the master data state to stdout.
+    ///
+    /// Mirrors the C++ `print_master_data()`: dumps the simulation state,
+    /// master pid, asset table and PDU summary. This is a debug helper.
+    pub fn print_master_data(&self) {
+        let state = unsafe { (*self.master_datap).state };
+        let master_pid = unsafe { (*self.master_datap).master_pid };
+        println!("print_master_data: master_pid={master_pid} state={state:?}");
+        for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+            let entry = unsafe { &(*self.master_datap).assets[i] };
+            if entry.asset_type == HakoAssetType::Unknown {
+                continue;
+            }
+            let name = hako_fixed2string(&entry.name);
+            println!("  asset[{i}] id={} name=\"{name}\" type={:?}", entry.id, entry.asset_type);
         }
     }
 }

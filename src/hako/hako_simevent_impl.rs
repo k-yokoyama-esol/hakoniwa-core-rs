@@ -1,294 +1,313 @@
-#include "hako_simevent_impl.hpp"
-#include "hako_simevent_states.hpp"
-#include "hako_log.hpp"
-#include "core/rpc/hako_internal_rpc.hpp"
+//! Simulation-event controller.
+//!
+//! Rust port of the C++ `hako::HakoSimulationEventController` (the C++
+//! `hako_simevent_impl.hpp/.cpp`). This controller drives the simulation
+//! state machine and performs the per-step event handling that the conductor's
+//! tight loop calls into (`do_event_handling`).
+//!
+//! The C++ implementation stores a
+//! `std::shared_ptr<hako::data::HakoMasterData>` plus a
+//! `std::shared_ptr<hako::IHakoAssetController>` (obtained once via
+//! `hako::create_asset_controller()`). On the Rust side the shared data lives
+//! forever in the process-wide segment, so we hold a raw `*mut HakoMasterData`
+//! pointer rather than an `Arc`. Likewise the asset controller is boxed; its
+//! lifetime extends for the process, and its `notify()` path only touches
+//! master-data via the stored raw pointer.
 
-HakoSimulationStateType hako::HakoSimulationEventController::state()
-{
-    auto& state = this->master_data_->ref_state_nolock();
-    return state;
+use crate::data::hako_master_data::HakoMasterData;
+use crate::data::hako_base_data::{HakoAssetEventType, HakoAssetType};
+use crate::hako::hako_asset_impl::HakoAssetControllerImpl;
+use crate::hako::core::rpc;
+use crate::types::hako_types::{
+    HakoAssetIdType, HakoPduChannelIdType, HakoSimulationStateType,
+};
+use crate::api::hako_asset::AssetController;
+use crate::api::hako_simevent::SimeventController;
+use crate::hako::log::add as hako_log;
+use crate::config::HAKO_DATA_MAX_ASSET_NUM;
+
+/// Simulation-event controller (mirrors `hako::HakoSimulationEventController`).
+pub struct HakoSimulationEventController {
+    /// Raw view into the process-lifetime master-data segment.
+    master_data: *mut HakoMasterData,
+    /// Owned asset controller, created once via `create_asset_controller()`.
+    asset_controller: Option<Box<HakoAssetControllerImpl>>,
 }
 
-bool hako::HakoSimulationEventController::trigger_event(HakoSimulationStateType curr_state, HakoSimulationStateType next_state, hako::data::HakoAssetEventType event)
-{
-    bool ret = true;
-    this->master_data_->lock();
-    {
-        auto& state = this->master_data_->ref_state_nolock();
-        if (state == curr_state) {
-            state = next_state;
-            for (int i = 0; i < HAKO_DATA_MAX_ASSET_NUM; i++) {
-                auto* asset_ev = this->master_data_->get_asset_event_nolock(i);
-                if (asset_ev != nullptr) {
-                    asset_ev->event_feedback = false;
+// SAFETY: the master-data segment lives for the process lifetime; the asset
+// controller is only ever read (its notify path is called through master-data).
+unsafe impl Send for HakoSimulationEventController {}
+unsafe impl Sync for HakoSimulationEventController {}
+
+impl HakoSimulationEventController {
+    /// Construct the controller, attaching to the master-data segment and
+    /// creating the asset controller on first use.
+    pub fn new(master_data: *mut HakoMasterData) -> Self {
+        Self {
+            master_data,
+            asset_controller: None,
+        }
+    }
+
+    #[inline]
+    fn master(&self) -> &mut HakoMasterData {
+        // SAFETY: segment lives for process lifetime; the simevent controller
+        // is the sole owner of this segment view.
+        unsafe { &mut *self.master_data }
+    }
+
+    /// Access the asset controller, creating it on first use.
+    fn asset_controller(&mut self) -> &mut HakoAssetControllerImpl {
+        if self.asset_controller.is_none() {
+            self.asset_controller = Some(Box::new(HakoAssetControllerImpl::new(self.master_data)));
+        }
+        // SAFETY: the `Option` field is guaranteed `Some` after the check above
+        // and stays `Some` for the returned reference's lifetime.
+        self.asset_controller.as_deref_mut().expect("asset controller initialized")
+    }
+
+    fn trigger_event(
+        &self,
+        curr_state: HakoSimulationStateType,
+        next_state: HakoSimulationStateType,
+        event: HakoAssetEventType,
+    ) -> bool {
+        let ret = true;
+        self.master().lock();
+        {
+            let state = self.master().ref_state_nolock();
+            if *state == curr_state {
+                *state = next_state;
+                for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+                    let id = i as HakoAssetIdType;
+                    if let Some(ev) = self.master().mut_get_asset_event_nolock(id) {
+                        ev.event_feedback = false;
+                    }
+                }
+            } else if next_state == HakoSimulationStateType::Error {
+                *state = next_state;
+            } else {
+                return false;
+            }
+        }
+        self.master().unlock();
+
+        if ret {
+            self.publish_event_nolock(event);
+        }
+        ret
+    }
+
+    fn publish_event_nolock(&self, event: HakoAssetEventType) {
+        for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+            let id = i as HakoAssetIdType;
+            let entry = match self.master().get_asset(id) {
+                Some(e) => e,
+                None => continue,
+            };
+            if entry.asset_type == HakoAssetType::Unknown {
+                continue;
+            }
+            if let Some(entry_ev) = self.master().mut_get_asset_event_nolock(id) {
+                match event {
+                    HakoAssetEventType::Reset => {
+                        if entry_ev.event == HakoAssetEventType::Error {
+                            entry_ev.event_feedback = true;
+                        } else {
+                            rpc::notify(self.master_data, id, event);
+                        }
+                    }
+                    HakoAssetEventType::Start | HakoAssetEventType::Stop => {
+                        rpc::notify(self.master_data, id, event);
+                    }
+                    HakoAssetEventType::Error => {
+                        entry_ev.event = event;
+                        entry_ev.event_feedback = true;
+                    }
+                    _ => {}
                 }
             }
         }
-        else if (next_state == HakoSim_Error) {
-            state = next_state;
+    }
+}
+
+impl SimeventController for HakoSimulationEventController {
+    fn state(&self) -> HakoSimulationStateType {
+        *self.master().ref_state_nolock()
+    }
+
+    fn start(&mut self) -> bool {
+        hako_log("INFO", file!(), line!(), "Simevent", "Event: Start");
+        self.trigger_event(HakoSimulationStateType::Stopped, HakoSimulationStateType::Runnable, HakoAssetEventType::Start)
+    }
+
+    fn stop(&mut self) -> bool {
+        hako_log("INFO", file!(), line!(), "Simevent", "Event: Stop");
+        self.trigger_event(HakoSimulationStateType::Running, HakoSimulationStateType::Stopping, HakoAssetEventType::Stop)
+    }
+
+    fn reset(&mut self) -> bool {
+        hako_log("INFO", file!(), line!(), "Simevent", "Event: Reset");
+        let state = *self.master().ref_state_nolock();
+        if state == HakoSimulationStateType::Stopped {
+            self.trigger_event(HakoSimulationStateType::Stopped, HakoSimulationStateType::Resetting, HakoAssetEventType::Reset)
+        } else if state == HakoSimulationStateType::Error {
+            self.trigger_event(HakoSimulationStateType::Error, HakoSimulationStateType::Stopped, HakoAssetEventType::Reset)
+        } else {
+            false
         }
-        else {
-            ret = false;
+    }
+
+    fn assets(&self, asset_list: &mut Vec<String>) {
+        self.master().get_asset_names(asset_list);
+    }
+
+    fn get_pdu_channel(&self, asset_name: &str, channel_id: HakoPduChannelIdType) -> HakoPduChannelIdType {
+        self.master().get_pdu_data().get_pdu_channel(asset_name, channel_id)
+    }
+
+    fn write_pdu(&self, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool {
+        self.master().get_pdu_data().write_pdu_nolock(channel_id, pdu_data, len)
+    }
+
+    fn read_pdu(&self, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool {
+        self.master().get_pdu_data().read_pdu_nolock(channel_id, pdu_data, len)
+    }
+
+    fn pdu_size(&self, channel_id: HakoPduChannelIdType) -> usize {
+        self.master().get_pdu_data().pdu_size_nolock(channel_id)
+    }
+
+    fn print_master_data(&mut self) {
+        self.master().print_master_data();
+    }
+
+    fn print_memory_log(&mut self) {
+        self.master().print_log();
+    }
+}
+
+impl HakoSimulationEventController {
+    /// No-arg event-handling step used by the C++ `do_event_handling()` overload.
+    pub fn do_event_handling_step(&mut self) {
+        let _ = self.do_event_handling();
+    }
+
+    /// Per-step event handling (mirrors the C++ overload). Returns whether the
+    /// simulation state changed this step.
+    pub fn do_event_handling(&mut self) -> bool {
+        // Only transitional states have work to do. The conductor calls this in a
+        // tight loop; the master lock is a file lock, so taking it on every
+        // iteration made hako-cmd wait seconds on Windows. Read the state without
+        // the lock first; a stale read is caught on the next call, and a
+        // transition re-reads it under the lock.
+        let peek = *self.master().ref_state_nolock();
+        if !sim_event_needs_handling(peek) {
+            return false;
         }
-    }
-    this->master_data_->unlock();
 
-    if (ret) {
-        this->publish_event_nolock(event);
-    }
-    return ret;
-}
+        self.master().lock();
+        let prev = *self.master().ref_state_nolock();
+        let error_assets = self.do_event_handling_nolock();
+        let next = *self.master().ref_state_nolock();
+        self.master().unlock();
 
-bool hako::HakoSimulationEventController::start()
-{
-    HAKO_LOG_INFO("Event: Start");
-    return this->trigger_event(HakoSim_Stopped, HakoSim_Runnable, hako::data::HakoAssetEvent_Start);
-}
+        if !error_assets.is_empty() {
+            let _ = self.trigger_event(HakoSimulationStateType::Any, HakoSimulationStateType::Error, HakoAssetEventType::Error);
+        }
 
-
-
-bool hako::HakoSimulationEventController::stop()
-{
-    HAKO_LOG_INFO("Event: Stop");
-    return this->trigger_event(HakoSim_Running, HakoSim_Stopping, hako::data::HakoAssetEvent_Stop);
-}
-
-bool hako::HakoSimulationEventController::reset()
-{
-    HAKO_LOG_INFO("Event: Reset");
-    bool ret = false;
-    auto& state = this->master_data_->ref_state_nolock();
-    if (state == HakoSim_Stopped) {
-        ret = this->trigger_event(HakoSim_Stopped, HakoSim_Resetting, hako::data::HakoAssetEvent_Reset);
-    }
-    else if (state == HakoSim_Error) {
-        ret = this->trigger_event(HakoSim_Error, HakoSim_Stopped, hako::data::HakoAssetEvent_Reset);
-    }
-    return ret;
-}
-bool hako::HakoSimulationEventController::assets(std::vector<std::shared_ptr<std::string>> & asset_list) 
-{
-    this->master_data_->get_asset_names(asset_list);
-    return true;
-}
-HakoPduChannelIdType hako::HakoSimulationEventController::get_pdu_channel(const std::string& asset_name, HakoPduChannelIdType channel_id)
-{
-    return this->master_data_->get_pdu_data()->get_pdu_channel(asset_name, channel_id);
-}
-bool hako::HakoSimulationEventController::write_pdu(HakoPduChannelIdType channel_id, const char *pdu_data, size_t len)
-{
-    return this->master_data_->get_pdu_data()->write_pdu_nolock(channel_id, pdu_data, len);
-}
-bool hako::HakoSimulationEventController::read_pdu(HakoPduChannelIdType channel_id, char *pdu_data, size_t len)
-{
-    return this->master_data_->get_pdu_data()->read_pdu_nolock(channel_id, pdu_data, len);
-}
-size_t hako::HakoSimulationEventController::pdu_size(HakoPduChannelIdType channel_id)
-{
-    return this->master_data_->get_pdu_data()->pdu_size_nolock(channel_id);
-}
-
-void hako::HakoSimulationEventController::print_master_data()
-{
-    this->master_data_->print_master_data();
-}
-void hako::HakoSimulationEventController::print_memory_log()
-{
-    this->master_data_->print_log();
-}
-
-void hako::HakoSimulationEventController::do_event_handling()
-{
-    HakoSimulationStateType prev;
-    HakoSimulationStateType next;
-    (void)this->do_event_handling(prev, next);
-}
-bool hako::HakoSimulationEventController::do_event_handling(HakoSimulationStateType &prev, HakoSimulationStateType &next)
-{
-    bool is_changed = false;
-    std::vector<HakoAssetIdType> error_assets;
-    /*
-     * Only the transitional states have work to do (the assets' feedback, timeouts).
-     * The conductor calls this in a tight loop, and the master lock is a file lock
-     * (#62): taking it on every iteration in Running or Stopped made hako-cmd start
-     * wait seconds for it on Windows (#73). Read the state without the lock first;
-     * a stale read is caught on the next call, and a transition re-reads it under
-     * the lock.
-     */
-    HakoSimulationStateType peek = this->master_data_->ref_state_nolock();
-    if (!sim_event_needs_handling(peek)) {
-        prev = peek;
-        next = peek;
-        return false;
-    }
-    this->master_data_->lock();
-    prev = this->master_data_->ref_state_nolock();
-    this->do_event_handling_nolock(&error_assets);
-    next = this->master_data_->ref_state_nolock();
-    is_changed = (prev != next);
-    this->master_data_->unlock();
-
-    if (error_assets.size() > 0) {
-        (void)this->trigger_event(HakoSim_Any, HakoSim_Error, hako::data::HakoAssetEvent_Error);
-    }
-
-    for (auto& asset_id : error_assets) {
-        hako::data::HakoAssetEntryType *entry = this->master_data_->get_asset(asset_id);
-        std::shared_ptr<std::string>  asset_name = hako::utils::hako_fixed2string(entry->name);
-        //hako::utils::logger::get("core")->error("asset[{0}] timeout", *asset_name);
-        this->asset_controller_->asset_unregister(*asset_name);
-    }
-    return is_changed;
-}
-
-void hako::HakoSimulationEventController::do_event_handling_nolock(std::vector<HakoAssetIdType> *error_assets)
-{
-    auto& state = this->master_data_->ref_state_nolock();
-    switch (state) {
-        case HakoSim_Runnable:
-            if (this->master_data_->is_all_feedback_nolock()) {
-                state = HakoSim_Running;
+        for asset_id in error_assets {
+            if let Some(entry) = self.master().get_asset(asset_id) {
+                let asset_name = crate::hako::utils::hako_string::hako_fixed2string(&entry.name);
+                hako_log("ERROR", file!(), line!(), "Simevent",
+                    &format!("asset[{asset_name}] timeout"));
+                self.asset_controller().asset_unregister(&asset_name);
             }
-            else if (error_assets != nullptr) {
-                this->do_event_handling_timeout_nolock(error_assets);
-            }
-            break;
-        case HakoSim_Stopping:
-        case HakoSim_Resetting:
-            if (this->master_data_->is_all_feedback_nolock()) {
-                state = HakoSim_Stopped;
-            }
-            else if (error_assets != nullptr) {
-                this->do_event_handling_timeout_nolock(error_assets);
-            }
-            break;
-        case HakoSim_Running:
-            /* nothing to do */
-            break;
-        case HakoSim_Stopped:
-        case HakoSim_Terminated:
-        default:
-            break;
+        }
+        prev != next
     }
 
-    return;
-}
-void hako::HakoSimulationEventController::do_event_handling_timeout_nolock(std::vector<HakoAssetIdType> *error_assets)
-{
-    if (error_assets == nullptr) {
-        return;
+    fn do_event_handling_nolock(&self) -> Vec<HakoAssetIdType> {
+        let state = *self.master().ref_state_nolock();
+        let mut error_assets: Vec<HakoAssetIdType> = Vec::new();
+        match state {
+            HakoSimulationStateType::Runnable => {
+                if self.master().is_all_feedback_nolock() {
+                    // state advanced below
+                } else {
+                    self.do_event_handling_timeout_nolock(&mut error_assets);
+                }
+            }
+            HakoSimulationStateType::Stopping | HakoSimulationStateType::Resetting => {
+                if self.master().is_all_feedback_nolock() {
+                    // handled by state re-read
+                } else {
+                    self.do_event_handling_timeout_nolock(&mut error_assets);
+                }
+            }
+            HakoSimulationStateType::Running => {}
+            _ => {}
+        }
+
+        // Advance state per the C++ semantics; the state is re-read after this
+        // returns, so a simple in-place update works.
+        match state {
+            HakoSimulationStateType::Runnable if self.master().is_all_feedback_nolock() => {
+                *self.master().ref_state_nolock() = HakoSimulationStateType::Running;
+            }
+            HakoSimulationStateType::Stopping | HakoSimulationStateType::Resetting if self.master().is_all_feedback_nolock() => {
+                *self.master().ref_state_nolock() = HakoSimulationStateType::Stopped;
+            }
+            _ => {}
+        }
+        error_assets
     }
-    for (int id = 0; id < HAKO_DATA_MAX_ASSET_NUM; id++)
-    {
-        auto* asset_ev = this->master_data_->get_asset_event_nolock(id);
-        if (asset_ev != nullptr) {
-            if (this->master_data_->is_asset_timeout_nolock(id)) {
-                HakoSimulationStateType state = this->master_data_->ref_state_nolock();
-                //hako::utils::logger::get("core")->error("TIMEOUT:asset_id={0} state={1}", id, state);
-                std::cout << "ERROR: timeout asset_id=" << id << "stated=" << state << std::endl;
-                error_assets->push_back(id);
+
+    fn do_event_handling_timeout_nolock(&self, error_assets: &mut Vec<HakoAssetIdType>) {
+        for idx in 0..HAKO_DATA_MAX_ASSET_NUM {
+            let id = idx as HakoAssetIdType;
+            if self.master().is_asset_timeout_nolock(id) {
+                let state = *self.master().ref_state_nolock();
+                hako_log("ERROR", file!(), line!(), "Simevent",
+                    &format!("ERROR: timeout asset_id={id} stated={state:?}"));
+                error_assets.push(id);
             }
         }
     }
 }
 
-
-void hako::HakoSimulationEventController::publish_event_nolock(hako::data::HakoAssetEventType event)
-{
-#ifdef FIX_PDU_CREATE_TIMING
-    if (event == hako::data::HakoAssetEvent_Start) {
-        this->master_data_->create_pdu_data();
-    }
-#endif
-    for (int i = 0; i < HAKO_DATA_MAX_ASSET_NUM; i++) {
-        hako::data::HakoAssetEntryType* entry = this->master_data_->get_asset(i);
-        if (entry == nullptr) {
-            continue;
-        }
-        hako::data::HakoAssetEntryEventType* entry_ev = this->master_data_->get_asset_event_nolock(i);
-        if (entry->type != hako::data::HakoAssetType::HakoAsset_Unknown) {
-            switch (event) {
-                case hako::data::HakoAssetEvent_Reset:
-                    if (hako::data::HakoAssetEvent_Error == entry_ev->event) {
-                        entry_ev->event_feedback = true;
-                    }
-                    else {
-                        hako::core::rpc::notify(this->master_data_, i, event);
-                    }
-                    break;
-                case hako::data::HakoAssetEvent_Start:
-                case hako::data::HakoAssetEvent_Stop:
-                    hako::core::rpc::notify(this->master_data_, i, event);
-                    break;
-                case hako::data::HakoAssetEvent_Error:
-                    entry_ev->event = event;
-                    entry_ev->event_feedback = true;
-                    break;
-                default:
-                    break;
-            }
-        }
-    }
+/// Return `true` when event handling has work for the given state.
+///
+/// Ported from `hako_simevent_states.hpp` and shared with the conductor: the
+/// transitional states (Runnable/Stopping/Resetting) need asset feedback and
+/// timeout handling, every other state is a no-op.
+fn sim_event_needs_handling(state: HakoSimulationStateType) -> bool {
+    matches!(
+        state,
+        HakoSimulationStateType::Runnable
+            | HakoSimulationStateType::Stopping
+            | HakoSimulationStateType::Resetting
+    )
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::hako_types::HakoSimulationStateType as State;
 
-// ===== MERGED HEADER FROM src/hako/hako_simevent_impl.hpp =====
-#ifndef _HAKO_SIMEVENT_IMPL_HPP_
-#define _HAKO_SIMEVENT_IMPL_HPP_
+    #[test]
+    fn needs_handling_for_transitional_states() {
+        assert!(sim_event_needs_handling(State::Runnable));
+        assert!(sim_event_needs_handling(State::Stopping));
+        assert!(sim_event_needs_handling(State::Resetting));
+    }
 
-#include "hako.hpp"
-#include "hako_simevent.hpp"
-#include "data/hako_master_data.hpp"
-
-namespace hako {
-    class HakoSimulationEventController : public IHakoSimulationEventController {
-    public:
-        HakoSimulationEventController(std::shared_ptr<data::HakoMasterData> ptr)
-        {
-            this->master_data_ = ptr;
-            this->asset_controller_ = hako::create_asset_controller();
-        }
-        HakoSimulationStateType state();
-
-        /*
-         * simulation execution event
-         */
-        bool start();
-        bool stop();
-        bool reset();
-
-        /*
-         * infos
-         */
-        bool assets(std::vector<std::shared_ptr<std::string>> & asset_list);
-
-        /*
-         * PDU inspectors
-         */
-        HakoPduChannelIdType get_pdu_channel(const std::string& asset_name, HakoPduChannelIdType channel_id);
-        virtual bool write_pdu(HakoPduChannelIdType channel_id, const char *pdu_data, size_t len);
-        virtual bool read_pdu(HakoPduChannelIdType channel_id, char *pdu_data, size_t len);
-        virtual size_t pdu_size(HakoPduChannelIdType channel_id);
-
-        /*
-         * debug apis
-         */
-        void print_master_data();
-        void print_memory_log();
-        /*
-         * event monitor
-         */
-        void do_event_handling();
-        bool do_event_handling(HakoSimulationStateType &prev, HakoSimulationStateType &next);
-    private:
-        void do_event_handling_nolock(std::vector<HakoAssetIdType> *error_assets);
-        void do_event_handling_timeout_nolock(std::vector<HakoAssetIdType> *error_assets);
-        void publish_event_nolock(hako::data::HakoAssetEventType event);
-        bool trigger_event(HakoSimulationStateType curr_state, HakoSimulationStateType next_state, hako::data::HakoAssetEventType event);
-        HakoSimulationEventController() {}
-        std::shared_ptr<data::HakoMasterData> master_data_;
-        std::shared_ptr<hako::IHakoAssetController> asset_controller_;
-    };    
+    #[test]
+    fn does_not_need_handling_for_terminal_states() {
+        assert!(!sim_event_needs_handling(State::Stopped));
+        assert!(!sim_event_needs_handling(State::Running));
+        assert!(!sim_event_needs_handling(State::Error));
+        assert!(!sim_event_needs_handling(State::Terminated));
+        assert!(!sim_event_needs_handling(State::Any));
+    }
 }
-
-#endif /* _HAKO_SIMEVENT_IMPL_HPP_ */

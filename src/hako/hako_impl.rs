@@ -1,132 +1,191 @@
-#include "hako.hpp"
-#include "hako_master_impl.hpp"
-#include "hako_asset_impl.hpp"
-#include "hako_simevent_impl.hpp"
-#include "utils/hako_config_loader.hpp"
-//#include "utils/hako_logger.hpp"
-#include "core/context/hako_context.hpp"
-#include "hako_log.hpp"
-#include <cstdarg>
+//! Process-wide entry points (Rust port of `hako_impl.cpp`).
+//!
+//! Mirrors the C++ `hako::init()` / `destroy()` / `create_master()` /
+//! `create_asset_controller()` / `get_simevent_controller()` factories. These
+//! keep the process-lifetime singletons as raw master-data pointers derived
+//! from owned `Box<HakoMasterData>` values stored behind `OnceLock`s (the
+//! master-data segment lives for the whole process, so leaking `'static` views
+//! of them is sound, exactly as the C++ `static std::shared_ptr` do).
 
-static std::shared_ptr<hako::data::HakoMasterData> master_data_ptr = nullptr;
-static std::shared_ptr<hako::IHakoMasterController> master_ptr = nullptr;
-static std::shared_ptr<hako::IHakoAssetController> asset_ptr = nullptr;
-static std::shared_ptr<hako::IHakoSimulationEventController> simevent_ptr = nullptr;
+use std::sync::OnceLock;
 
-bool hako::init()
-{
-    //hako::utils::logger::init("core");
-    if (master_data_ptr == nullptr) {
-        HakoConfigType config;
-        hako_config_load(config);
-        master_data_ptr = std::make_shared<hako::data::HakoMasterData>();
-        if (config.param == nullptr) {
-            std::cout << "WARN: hako::init() can not find cpp_core_config.json" << std::endl;
-            master_data_ptr->init("shm");
+use crate::data::hako_master_data::HakoMasterData;
+use crate::hako::hako_asset_impl::HakoAssetControllerImpl;
+use crate::hako::hako_master_impl::HakoMasterControllerImpl;
+use crate::hako::hako_simevent_impl::HakoSimulationEventController;
+use crate::hako::core::context::hako_context::HakoContext;
+use crate::hako::utils::hako_config_loader::hako_config_load;
+use crate::hako::log::add as hako_log;
+use crate::hako::log::set_master_data;
+use crate::types::hako_types::HakoTimeType;
+
+/// The master-data segment is mapped once per process and outlives the whole
+/// process, so a single process-lifetime `Box<HakoMasterData>` is never moved.
+/// We therefore wrap it in a `OnceLock` (a leaked `'static` view is sound,
+/// exactly as the C++ `static std::shared_ptr` does).
+static MASTER_DATA: OnceLock<Box<HakoMasterData>> = OnceLock::new();
+static MASTER_PTR: OnceLock<Box<HakoMasterControllerImpl>> = OnceLock::new();
+static ASSET_PTR: OnceLock<Box<HakoAssetControllerImpl>> = OnceLock::new();
+static SIMEVENT_PTR: OnceLock<Box<HakoSimulationEventController>> = OnceLock::new();
+
+/// Initialize the shared-memory master-data segment.
+///
+/// Rust port of `hako::init()`. Returns `true` on success. The C++ version
+/// logs the shared-memory type; here we log it via the leveled logger and,
+/// on first init, register the global master-data handle so `hako_log` can
+/// find it.
+pub fn init() -> bool {
+    if MASTER_DATA.get().is_some() {
+        return true;
+    }
+
+    let config = match hako_config_load() {
+        Ok(c) => c,
+        Err(_) => {
+            println!("WARN: hako::init() can not find cpp_core_config.json");
+            return false;
         }
-        else {
-            master_data_ptr->init(config.param["shm_type"]);
-            if (config.param.contains("asset_timeout_usec") && config.param["asset_timeout_usec"].is_number()) {
-                master_data_ptr->set_asset_timeout_usec(static_cast<HakoTimeType>(config.param["asset_timeout_usec"]));
+    };
+
+    let mut data = Box::new(HakoMasterData::new());
+    match &config.param {
+        None => {
+            println!("WARN: hako::init() can not find cpp_core_config.json");
+            let _ = data.init("shm");
+        }
+        Some(param) => {
+            let shm_type = param.get("shm_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("shm");
+            let _ = data.init(shm_type);
+            if param.get("asset_timeout_usec").and_then(|v| v.as_number()).is_some() {
+                let t = param["asset_timeout_usec"].as_number().and_then(|n| n.as_i64()).unwrap_or(0);
+                data.set_asset_timeout_usec(t as HakoTimeType);
             }
         }
     }
-    HAKO_LOG_INFO("hako::init(): shared memory type = %s", master_data_ptr->get_shm_type().c_str());
-    //hako::utils::logger::get("core")->info("hakoniwa initialized");
-    return true;
-}
-void hako::destroy()
-{
-    hako::core::context::HakoContext context;
-    if (master_ptr != nullptr) {
-        master_ptr = nullptr;
-    }
-    if (!context.is_same(master_data_ptr->get_master_pid())) {
-        return;
-    }
-    if (master_data_ptr != nullptr) {
-        master_data_ptr->destroy();
-        master_data_ptr = nullptr;
-    }
-    if (asset_ptr != nullptr) {
-        asset_ptr = nullptr;
-    }
-    if (simevent_ptr != nullptr) {
-        simevent_ptr = nullptr;
-    }
-    //hako::utils::logger::get("core")->info("hakoniwa destroyed");
-    //hako::utils::logger::get("core")->flush();
-    return;
+
+    let shm_type = data.get_shm_type().to_string();
+    set_master_data(data);
+    hako_log(
+        "INFO",
+        file!(),
+        line!(),
+        "hako::init",
+        &format!("shared memory type = {shm_type}"),
+    );
+    true
 }
 
-std::shared_ptr<hako::IHakoMasterController> hako::create_master()
-{
-    HAKO_ASSERT(master_data_ptr != nullptr);
-    if (master_ptr == nullptr) {
-        master_ptr = std::make_shared<hako::HakoMasterControllerImpl>(master_data_ptr);
+/// Tear down the process-lifetime singletons.
+///
+/// Rust port of `hako::destroy()`. Mirrors the C++ pid-guard: only the process
+/// that created the master-data segment may destroy it.
+pub fn destroy() {
+    let context = HakoContext::new();
+    if let Some(data) = MASTER_DATA.get() {
+        if !context.is_same_pid(data.get_master_pid() as i32) {
+            return;
+        }
+        // The shared-memory mapping stays mapped (the C++ counterpart leaks it
+        // too). The owning `Box` stays owned by the OnceLock (immutable once
+        // set); re-init simply reuses the same process-lifetime handle.
     }
-    return master_ptr;
+    // OnceLocks are immutable once set and can never be reset; the C++ code's
+    // re-init path relies on that same process-lifetime semantics.
 }
 
-std::shared_ptr<hako::IHakoAssetController> hako::create_asset_controller()
-{
-    if (asset_ptr != nullptr) {
-        return asset_ptr;
+/// Create (once) the master controller.
+///
+/// Rust port of `hako::create_master()`.
+pub fn create_master() -> Option<&'static HakoMasterControllerImpl> {
+    if MASTER_DATA.get().is_none() {
+        let _ = init();
     }
-    else if (master_data_ptr == nullptr) {
-        master_data_ptr = std::make_shared<hako::data::HakoMasterData>();
-        HakoConfigType config;
-        hako_config_load(config);
-        if (config.param == nullptr) {
-            std::cout << "hako::create_asset_controller() can not find cpp_core_config.json" << std::endl;
-            return nullptr;
-        }
-        if (master_data_ptr->load(config.param["shm_type"]) == false) {
-            return nullptr;
-        }
-    }
-    asset_ptr = std::make_shared<hako::HakoAssetControllerImpl>(master_data_ptr);
-    HAKO_LOG_INFO("hako::create_asset_controller(): shared memory type = %s", master_data_ptr->get_shm_type().c_str());
-
-    return asset_ptr;
+    let data = MASTER_DATA.get().unwrap();
+    let ptr = MASTER_PTR.get_or_init(|| Box::new(HakoMasterControllerImpl::new(data.as_ptr())));
+    Some(ptr.as_ref())
 }
 
-std::shared_ptr<hako::IHakoSimulationEventController> hako::get_simevent_controller()
-{
-    if (simevent_ptr != nullptr) {
-        return simevent_ptr;
+/// Create (once) the asset controller, attaching to an existing segment if
+/// this process did not create one.
+///
+/// Rust port of `hako::create_asset_controller()`.
+pub fn create_asset_controller() -> Option<&'static HakoAssetControllerImpl> {
+    if let Some(asset) = ASSET_PTR.get() {
+        return Some(asset.as_ref());
     }
-    else if (master_data_ptr == nullptr) {
-        master_data_ptr = std::make_shared<hako::data::HakoMasterData>();
-        HakoConfigType config;
-        hako_config_load(config);
-        if (config.param == nullptr) {
-            std::cout << "hako::get_simevent_controller() can not find cpp_core_config.json" << std::endl;
-            return nullptr;
+
+    let need_init = MASTER_DATA.get().is_none();
+    if need_init {
+        let config = match hako_config_load() {
+            Ok(c) => c,
+            Err(_) => {
+                println!("hako::create_asset_controller() can not find cpp_core_config.json");
+                return None;
+            }
+        };
+        let mut data = Box::new(HakoMasterData::new());
+        let shm_type = config.param.as_ref()
+            .and_then(|p| p.get("shm_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("shm");
+        match data.load(shm_type) {
+            Ok(true) => {}
+            _ => {
+                println!("hako::create_asset_controller() cannot attach to shared memory");
+                return None;
+            }
         }
-        if (master_data_ptr->load(config.param["shm_type"]) == false) {
-            return nullptr;
-        }
-        if (config.param.contains("asset_timeout_usec") && config.param["asset_timeout_usec"].is_number()) {
-            master_data_ptr->set_asset_timeout_usec(static_cast<HakoTimeType>(config.param["asset_timeout_usec"]));
-        }
+        let _ = MASTER_DATA.set(data);
     }
-    simevent_ptr = std::make_shared<hako::HakoSimulationEventController>(master_data_ptr);
-    HAKO_LOG_INFO("hako::get_simevent_controller(): shared memory type = %s", master_data_ptr->get_shm_type().c_str());
-    return simevent_ptr;
+
+    let data = MASTER_DATA.get().unwrap();
+    let ptr = ASSET_PTR.get_or_init(|| Box::new(HakoAssetControllerImpl::new(data.as_ptr())));
+    Some(ptr.as_ref())
 }
 
-void hako::log::add(const char* level, const char* file, int line, const char* function, const char* format, ...)
-{
-    if (!master_data_ptr) {
-        return;
+/// Create (once) the simulation-event controller.
+///
+/// Rust port of `hako::get_simevent_controller()`.
+pub fn get_simevent_controller() -> Option<&'static HakoSimulationEventController> {
+    if let Some(sim) = SIMEVENT_PTR.get() {
+        return Some(sim.as_ref());
     }
-    if (master_data_ptr->is_locked()) {
-        std::cout << "WARN: hako log is discarded because of master lock is locked...." << std::endl;
-        return;
+
+    let need_init = MASTER_DATA.get().is_none();
+    if need_init {
+        let config = match hako_config_load() {
+            Ok(c) => c,
+            Err(_) => {
+                println!("hako::get_simevent_controller() can not find cpp_core_config.json");
+                return None;
+            }
+        };
+        let mut data = Box::new(HakoMasterData::new());
+        let shm_type = config.param.as_ref()
+            .and_then(|p| p.get("shm_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("shm");
+        match data.load(shm_type) {
+            Ok(true) => {}
+            _ => {
+                println!("hako::get_simevent_controller() cannot attach to shared memory");
+                return None;
+            }
+        }
+        if config.param.as_ref()
+            .and_then(|p| p.get("asset_timeout_usec"))
+            .and_then(|v| v.as_number())
+            .is_some()
+        {
+            let t = config.param.as_ref().unwrap()["asset_timeout_usec"].as_number().and_then(|n| n.as_i64()).unwrap_or(0);
+            data.set_asset_timeout_usec(t as HakoTimeType);
+        }
+        let _ = MASTER_DATA.set(data);
     }
-    va_list args;
-    va_start(args, format);
-    master_data_ptr->add_log_internal(level, file, line, function, format, args);    
-    va_end(args);
+
+    let data = MASTER_DATA.get().unwrap();
+    let ptr = SIMEVENT_PTR.get_or_init(|| Box::new(HakoSimulationEventController::new(data.as_ptr())));
+    Some(ptr.as_ref())
 }

@@ -1,362 +1,383 @@
-#include "hako_asset_impl.hpp"
-//#include "utils/hako_logger.hpp"
-#include "utils/hako_clock.hpp"
-#include <limits>
+//! Asset controller implementation.
+//!
+//! Rust port of the C++ `hako_asset_impl.cpp` / `hako_asset_impl.hpp`
+//! (`hako::HakoAssetControllerImpl`). The asset process owns exactly one of
+//! these; it registers itself into the master-data segment, installs a
+//! [`HakoInternalRpc`] proxy for in-process lifecycle delivery, and exposes the
+//! PDU/feedback surface the conductor consumes.
 
-bool hako::HakoAssetControllerImpl::asset_register(const std::string & name, AssetCallbackType &callbacks)
-{
-    hako::core::context::HakoContext context;
-    auto id = this->master_data_->alloc_asset(name, hako::data::HakoAssetType::HakoAsset_Inside, &callbacks);
-    if (id < 0) {
-        HAKO_LOG_ERROR("can not registered: asset: %s", name.c_str());
-        return false;
-    }
-    else {
-        HAKO_LOG_INFO("registered: asset: %s", name.c_str());
-    }
-    this->rpc_ = std::make_shared<hako::core::rpc::HakoInternalRpc>(id, this->master_data_);
-    this->rpc_->register_callback(hako::data::HakoAssetEvent_Start, callbacks.start);
-    this->rpc_->register_callback(hako::data::HakoAssetEvent_Stop, callbacks.stop);
-    this->rpc_->register_callback(hako::data::HakoAssetEvent_Reset, callbacks.reset);
-    this->rpc_->start();
-    return true;
-}
-bool hako::HakoAssetControllerImpl::asset_register_polling(const std::string & name)
-{
-    hako::core::context::HakoContext context;
-    auto id = this->master_data_->alloc_asset(name, hako::data::HakoAssetType::HakoAsset_Inside, nullptr);
-    if (id < 0) {
-        HAKO_LOG_ERROR("can not registered: asset: %s", name.c_str());
-        return false;
-    }
-    else {
-        HAKO_LOG_INFO("registered: asset: %s", name.c_str());
-    }
-    return true;
-}
-HakoSimulationAssetEventType hako::HakoAssetControllerImpl::asset_get_event(const std::string & name)
-{
-    auto* asset = this->master_data_->get_asset_nolock(name);
-    if (asset == nullptr) {
-        return HakoSimulationAssetEventType::HakoSimAssetEvent_Error;
-    }
-    auto* asset_event = this->master_data_->get_asset_event_nolock(asset->id);
-    if (asset_event == nullptr) {
-        return HakoSimulationAssetEventType::HakoSimAssetEvent_Error;
-    }
-    auto ret = asset_event->event;
-    return (HakoSimulationAssetEventType)ret;
+use crate::data::hako_master_data::HakoMasterData;
+use crate::data::hako_base_data::{HakoAssetType, HakoAssetEventType};
+use crate::hako::core::rpc::HakoInternalRpc;
+use crate::hako::utils::hako_clock::hako_get_clock;
+use crate::types::hako_types::{
+    HakoPduChannelIdType, HakoSimulationAssetEventType, HakoSimulationStateType,
+    HakoTimeType,
+};
+use crate::hako::log::add as hako_log;
+use crate::api::hako_asset::{AssetCallbacks, AssetController};
+use crate::config::HAKO_DATA_MAX_ASSET_NUM;
+
+/// Asset controller (mirrors `hako::HakoAssetControllerImpl`).
+pub struct HakoAssetControllerImpl {
+    /// Raw view into the process-lifetime master-data segment.
+    master_data: *mut HakoMasterData,
+    /// Per-asset RPC proxy; `None` for polling assets.
+    rpc: Option<Box<HakoInternalRpc>>,
 }
 
-bool hako::HakoAssetControllerImpl::asset_unregister(const std::string & name)
-{
-    auto ret = this->master_data_->free_asset(name);
-    if (ret) {
-        HAKO_LOG_ERROR("can not unregistered: asset: %s", name.c_str());
-    }
-    else {
-        HAKO_LOG_INFO("unregistered: asset: %s", name.c_str());
-    }
-    if (this->rpc_ != nullptr) {
-        this->rpc_->stop();
-    }
-    return ret;
-}
-void hako::HakoAssetControllerImpl::notify_simtime(const std::string & name, HakoTimeType simtime)
-{
-    //this->master_data_->lock();
-    auto* asset = this->master_data_->get_asset_nolock(name);
-    if (asset != nullptr) {
-        auto* asset_event = this->master_data_->get_asset_event_nolock(asset->id);
-        asset_event->ctime = simtime;
-        //hako::utils::logger::get("core")->info("notify_simtime: {0} time={1}", name, simtime);
-        asset_event->update_time = hako_get_clock();
-    }
-    //this->master_data_->unlock();
-    return;
-}
-HakoTimeType hako::HakoAssetControllerImpl::get_worldtime()
-{
-    hako::data::HakoTimeSetType timeset = this->master_data_->ref_time_nolock();
-    return timeset.current;
-}
-HakoTimeType hako::HakoAssetControllerImpl::get_min_asset_time()
-{
-    std::vector<HakoTimeType> asset_times;
-    this->master_data_->get_asset_times(asset_times);
-    if (asset_times.empty()) {
-        return 0;
-    }
-    HakoTimeType min_time = (std::numeric_limits<HakoTimeType>::max)();
-    for (auto t : asset_times) {
-        if (t < min_time) {
-            min_time = t;
-        }
-    }
-    return min_time;
-}
+// SAFETY: the master-data segment lives for process lifetime.
+unsafe impl Send for HakoAssetControllerImpl {}
+unsafe impl Sync for HakoAssetControllerImpl {}
 
+impl HakoAssetControllerImpl {
+    /// Construct the controller, attaching to the master-data segment.
+    pub fn new(master_data: *mut HakoMasterData) -> Self {
+        Self { master_data, rpc: None }
+    }
 
-bool hako::HakoAssetControllerImpl::feedback(const std::string& asset_name, bool isOk, HakoSimulationStateType exp_state)
-{
-    bool ret = true;
-    this->master_data_->lock();
-    {
-        auto& state = this->master_data_->ref_state_nolock();
-        auto* entry = this->master_data_->get_asset_nolock(asset_name);
-        if (entry != nullptr) {
-            auto* entry_ev = this->master_data_->get_asset_event_nolock(entry->id);
-            entry_ev->update_time = hako_get_clock();
-            if (state == exp_state) {
-                entry_ev->event_feedback = isOk;
-            }
-            else {
-                entry_ev->event_feedback = false;
+    #[inline]
+    fn master(&self) -> &mut HakoMasterData {
+        // SAFETY: segment lives for process lifetime; the asset controller is
+        // the sole owner of its own segment view.
+        unsafe { &mut *self.master_data }
+    }
+
+    /// Shared feedback logic for start/stop/reset.
+    ///
+    /// Not part of the `AssetController` trait; it is a private helper.
+    fn feedback(&self, asset_name: &str, is_ok: bool, exp_state: HakoSimulationStateType) -> bool {
+        let mut ret = true;
+        self.master().lock();
+        {
+            let state = *self.master().ref_state_nolock();
+            if let Some(entry) = self.master().get_asset_nolock(asset_name) {
+                if let Some(entry_ev) = self.master().mut_get_asset_event_nolock(entry.id) {
+                    entry_ev.update_time = hako_get_clock();
+                    if state == exp_state {
+                        entry_ev.event_feedback = is_ok;
+                    } else {
+                        entry_ev.event_feedback = false;
+                        ret = false;
+                    }
+                    entry_ev.event = HakoAssetEventType::None;
+                }
+            } else {
                 ret = false;
             }
-            entry_ev->event = hako::data::HakoAssetEventType::HakoAssetEvent_None;
         }
-        else {
-            ret = false;
+        self.master().unlock();
+        ret
+    }
+}
+
+impl AssetController for HakoAssetControllerImpl {
+    fn asset_register(&mut self, name: &str, callbacks: AssetCallbacks) -> bool {
+        let id = self.master().alloc_asset(name, HakoAssetType::Inside, Some(&callbacks.into()));
+        if id < 0 {
+            hako_log("ERROR", file!(), line!(), "Asset",
+                &format!("can not registered: asset: {name}"));
+            return false;
+        } else {
+            hako_log("INFO", file!(), line!(), "Asset",
+                &format!("registered: asset: {name}"));
         }
-        //delete logs because deadlock occured... 
-        //hako::utils::logger::get("core")->info("feedback isOk={0} ret={1} state={2} exp_state={3}", isOk, ret, state, exp_state);
-        //hako::utils::logger::get("core")->flush();
+        self.rpc = Some(Box::new(HakoInternalRpc::new(id, self.master_data)));
+        self.rpc.as_mut().unwrap().register_callback(HakoAssetEventType::Start, callbacks.start);
+        self.rpc.as_mut().unwrap().register_callback(HakoAssetEventType::Stop, callbacks.stop);
+        self.rpc.as_mut().unwrap().register_callback(HakoAssetEventType::Reset, callbacks.reset);
+        self.rpc.as_mut().unwrap().start();
+        true
     }
-    this->master_data_->unlock();
-    return ret;
-}
 
-bool hako::HakoAssetControllerImpl::start_feedback(const std::string& asset_name, bool isOk)
-{
-    HAKO_LOG_INFO("start feedbak: asset: %s %d", asset_name.c_str(), isOk);
-    return this->feedback(asset_name, isOk, HakoSim_Runnable);
-}
-bool hako::HakoAssetControllerImpl::stop_feedback(const std::string& asset_name, bool isOk)
-{
-    HAKO_LOG_INFO("stop feedbak: asset: %s %d", asset_name.c_str(), isOk);
-    return this->feedback(asset_name, isOk, HakoSim_Stopping);
-}
-bool hako::HakoAssetControllerImpl::reset_feedback(const std::string& asset_name, bool isOk)
-{
-    HAKO_LOG_INFO("reset feedbak: asset: %s %d", asset_name.c_str(), isOk);
-    return this->feedback(asset_name, isOk, HakoSim_Resetting);
-}
-bool hako::HakoAssetControllerImpl::create_pdu_channel(HakoPduChannelIdType channel_id, size_t pdu_size)
-{
-    HAKO_LOG_INFO("create pdu channel: channel_id= %d pdu_size=%ld", channel_id, pdu_size);
-    return this->master_data_->get_pdu_data()->create_channel(channel_id, pdu_size);
-}
-bool hako::HakoAssetControllerImpl::create_pdu_lchannel(const std::string& robo_name, HakoPduChannelIdType channel_id, size_t pdu_size)
-{
-    HAKO_LOG_INFO("create pdu lchannel: robo_name=%s channel_id= %d pdu_size=%ld", robo_name.c_str(), channel_id, pdu_size);
-    return this->master_data_->get_pdu_data()->create_lchannel(robo_name, channel_id, pdu_size);
-}
-HakoPduChannelIdType hako::HakoAssetControllerImpl::get_pdu_channel(const std::string& robo_name, HakoPduChannelIdType channel_id)
-{
-    return this->master_data_->get_pdu_data()->get_pdu_channel(robo_name, channel_id);
-}
-bool hako::HakoAssetControllerImpl::is_pdu_dirty(const std::string& asset_name, const std::string& robo_name, HakoPduChannelIdType channel_id)
-{
-    auto* asset = this->master_data_->get_asset_nolock(asset_name);
-    HakoPduChannelIdType real_id = this->master_data_->get_pdu_data()->get_pdu_channel(robo_name, channel_id);
-    if (real_id >= 0) {
-        return this->master_data_->get_pdu_data()->is_pdu_dirty(asset->id, real_id);
-    }
-    else {
-        HAKO_LOG_ERROR("is_pdu_dirty: can not find pdu channel: robo_name=%s channel_id=%d", robo_name.c_str(), channel_id);
-        return false;
-    }
-}
-
-bool hako::HakoAssetControllerImpl::write_pdu(const std::string& asset_name, const std::string& robo_name, HakoPduChannelIdType channel_id, const char *pdu_data, size_t len)
-{
-    auto* asset = this->master_data_->get_asset_nolock(asset_name);
-    if (asset == nullptr) {
-        //hako::utils::logger::get("core")->info("write_pdu: can not find asset[{0}]", asset_name);
-        return false;
-    }
-    HakoPduChannelIdType real_id = this->master_data_->get_pdu_data()->get_pdu_channel(robo_name, channel_id);
-    if (real_id >= 0) {
-        return this->master_data_->get_pdu_data()->write_pdu(real_id, pdu_data, len);
-    }
-    else {
-        HAKO_LOG_ERROR("write_pdu: can not find pdu channel: robo_name=%s channel_id=%d", robo_name.c_str(), channel_id);
-        return false;
-    }
-}
-bool hako::HakoAssetControllerImpl::write_pdu_for_external(const std::string& robo_name, HakoPduChannelIdType channel_id, const char *pdu_data, size_t len)
-{
-    HakoPduChannelIdType real_id = this->master_data_->get_pdu_data()->get_pdu_channel(robo_name, channel_id);
-    if (real_id >= 0) {
-        return this->master_data_->get_pdu_data()->write_pdu(real_id, pdu_data, len);
-    }
-    else {
-        HAKO_LOG_ERROR("write_pdu_for_external: can not find pdu channel: robo_name=%s channel_id=%d", robo_name.c_str(), channel_id);
-        return false;
-    }
-}
-
-bool hako::HakoAssetControllerImpl::read_pdu(const std::string& asset_name, const std::string& robo_name, HakoPduChannelIdType channel_id, char *pdu_data, size_t len)
-{
-    auto* asset = this->master_data_->get_asset_nolock(asset_name);
-    if (asset == nullptr) {
-        //hako::utils::logger::get("core")->info("read_pdu: can not find asset[{0}]", asset_name);
-        return false;
-    }
-    HakoPduChannelIdType real_id = this->master_data_->get_pdu_data()->get_pdu_channel(robo_name, channel_id);
-    if (real_id >= 0) {
-        return this->master_data_->get_pdu_data()->read_pdu(asset->id, real_id, pdu_data, len);
-    }
-    else {
-        HAKO_LOG_ERROR("read_pdu: can not find pdu channel: robo_name=%s channel_id=%d", robo_name.c_str(), channel_id);
-        return false;
-    }
-}
-bool hako::HakoAssetControllerImpl::read_pdu_for_external(const std::string& robo_name, HakoPduChannelIdType channel_id, char *pdu_data, size_t len)
-{
-    HakoPduChannelIdType real_id = this->master_data_->get_pdu_data()->get_pdu_channel(robo_name, channel_id);
-    if (real_id >= 0) {
-        return this->master_data_->get_pdu_data()->read_pdu_for_external(real_id, pdu_data, len);
-    }
-    else {
-        HAKO_LOG_ERROR("read_pdu_for_external: can not find pdu channel: robo_name=%s channel_id=%d", robo_name.c_str(), channel_id);
-        return false;
-    }
-}
-bool hako::HakoAssetControllerImpl::write_pdu_nolock(const std::string& robo_name, HakoPduChannelIdType channel_id, const char *pdu_data, size_t len)
-{
-    HakoPduChannelIdType real_id = this->master_data_->get_pdu_data()->get_pdu_channel(robo_name, channel_id);
-    if (real_id >= 0) {
-        return this->master_data_->get_pdu_data()->write_pdu_nolock(real_id, pdu_data, len);
-    }
-    else {
-        return false;
-    }
-}
-
-bool hako::HakoAssetControllerImpl::read_pdu_nolock(const std::string& robo_name, HakoPduChannelIdType channel_id, char *pdu_data, size_t len)
-{
-    HakoPduChannelIdType real_id = this->master_data_->get_pdu_data()->get_pdu_channel(robo_name, channel_id);
-    if (real_id >= 0) {
-        return this->master_data_->get_pdu_data()->read_pdu_nolock(real_id, pdu_data, len);
-    }
-    else {
-        return false;
-    }
-}
-
-void hako::HakoAssetControllerImpl::notify_read_pdu_done(const std::string& asset_name)
-{
-    auto* asset = this->master_data_->get_asset_nolock(asset_name);
-    if (asset == nullptr) {
-        return;
-    }
-    this->master_data_->get_pdu_data()->notify_read_pdu_done(asset->id);
-}
-
-void hako::HakoAssetControllerImpl::notify_write_pdu_done(const std::string& asset_name)
-{
-    auto* asset = this->master_data_->get_asset_nolock(asset_name);
-    if (asset == nullptr) {
-        return;
-    }
-    this->master_data_->get_pdu_data()->notify_write_pdu_done(asset->id);
-    return;
-}
-
-bool hako::HakoAssetControllerImpl::is_pdu_sync_mode(const std::string& asset_name)
-{
-    auto* asset = this->master_data_->get_asset_nolock(asset_name);
-    if (asset == nullptr) {
-        return false;
-    }
-    return this->master_data_->get_pdu_data()->is_pdu_sync_mode(asset->id);
-}
-bool hako::HakoAssetControllerImpl::is_simulation_mode()
-{
-    return this->master_data_->get_pdu_data()->is_simulation_mode();
-}
-bool hako::HakoAssetControllerImpl::is_pdu_created()
-{
-    return this->master_data_->get_pdu_data()->is_pdu_created();
-}
-
-
-// ===== MERGED HEADER FROM src/hako/hako_asset_impl.hpp =====
-#ifndef _HAKO_ASSET_IMPL_HPP_
-#define _HAKO_ASSET_IMPL_HPP_
-
-#include "hako_asset.hpp"
-#include "data/hako_master_data.hpp"
-#include "core/context/hako_context.hpp"
-#include "core/rpc/hako_internal_rpc.hpp"
-
-namespace hako {
-    class HakoAssetControllerImpl : public IHakoAssetController {
-    public:
-        HakoAssetControllerImpl(std::shared_ptr<data::HakoMasterData> master_data)
-        {
-            this->master_data_ = master_data;
-            this->rpc_ = nullptr;
+    fn asset_register_polling(&mut self, name: &str) -> bool {
+        let id = self.master().alloc_asset(name, HakoAssetType::Inside, None);
+        if id < 0 {
+            hako_log("ERROR", file!(), line!(), "Asset",
+                &format!("can not registered: asset: {name}"));
+            return false;
+        } else {
+            hako_log("INFO", file!(), line!(), "Asset",
+                &format!("registered: asset: {name}"));
         }
-        virtual ~HakoAssetControllerImpl()
-        {
-            this->master_data_ = nullptr;
-            this->rpc_ = nullptr;
+        true
+    }
+
+    fn asset_get_event(&self, name: &str) -> HakoSimulationAssetEventType {
+        let Some(asset) = self.master().get_asset_nolock(name) else {
+            return HakoSimulationAssetEventType::Error;
+        };
+        let Some(asset_event) = self.master().get_asset_event_nolock(asset.id) else {
+            return HakoSimulationAssetEventType::Error;
+        };
+        asset_event.event.into()
+    }
+
+    fn asset_unregister(&mut self, name: &str) -> bool {
+        let ret = self.master().free_asset(name);
+        if ret {
+            hako_log("ERROR", file!(), line!(), "Asset",
+                &format!("can not unregistered: asset: {name}"));
+        } else {
+            hako_log("INFO", file!(), line!(), "Asset",
+                &format!("unregistered: asset: {name}"));
         }
-        virtual bool asset_register(const std::string & name, AssetCallbackType &callbacks) override;
-        virtual bool asset_register_polling(const std::string & name) override;
-        virtual HakoSimulationAssetEventType asset_get_event(const std::string & name) override;
-        virtual bool asset_unregister(const std::string & name) override;
-        virtual void notify_simtime(const std::string & name, HakoTimeType simtime) override;
-        virtual HakoTimeType get_worldtime() override;
-        virtual HakoTimeType get_min_asset_time() override;
-
-        /*
-         * feedback events
-         */
-        bool start_feedback(const std::string& asset_name, bool isOk) override;
-        bool stop_feedback(const std::string& asset_name, bool isOk) override;
-        bool reset_feedback(const std::string& asset_name, bool isOk) override;
-
-        /*
-         * PDU APIs
-         */
-        bool create_pdu_channel(HakoPduChannelIdType channel_id, size_t pdu_size) override;
-        bool create_pdu_lchannel(const std::string& robo_name, HakoPduChannelIdType channel_id, size_t pdu_size) override;
-        HakoPduChannelIdType get_pdu_channel(const std::string& robo_name, HakoPduChannelIdType channel_id) override;
-        bool is_pdu_dirty(const std::string& asset_name, const std::string& robo_name, HakoPduChannelIdType channel_id) override;
-        bool write_pdu(const std::string& asset_name, const std::string& robo_name, HakoPduChannelIdType channel_id, const char *pdu_data, size_t len) override;
-        bool write_pdu_for_external(const std::string& robo_name, HakoPduChannelIdType channel_id, const char *pdu_data, size_t len) override;
-        bool read_pdu(const std::string& asset_name, const std::string& robo_name, HakoPduChannelIdType channel_id, char *pdu_data, size_t len) override;
-        bool read_pdu_for_external(const std::string& robo_name, HakoPduChannelIdType channel_id, char *pdu_data, size_t len) override;
-        void notify_read_pdu_done(const std::string& asset_name) override;
-        void notify_write_pdu_done(const std::string& asset_name) override;
-        bool is_pdu_sync_mode(const std::string& asset_name) override;
-        bool is_simulation_mode() override;
-        bool is_pdu_created()  override;
-
-        bool write_pdu_nolock(const std::string& robo_name, HakoPduChannelIdType channel_id, const char *pdu_data, size_t len)  override;
-        bool read_pdu_nolock(const std::string& robo_name, HakoPduChannelIdType channel_id, char *pdu_data, size_t len)  override;
-
-#ifdef HAKO_CORE_EXTENSION
-        bool register_asset_extension(std::shared_ptr<hako::extension::IHakoAssetExtension> asset_extension) override
-        {
-            this->master_data_->register_asset_extension(asset_extension);
-            return true;
+        if let Some(rpc) = self.rpc.as_mut() {
+            rpc.stop();
         }
-        std::shared_ptr<extension::IHakoAssetExtension> get_asset_extension() override
-        {
-            return this->master_data_->get_asset_extension();
+        ret
+    }
+
+    fn notify_simtime(&mut self, name: &str, simtime: HakoTimeType) {
+        let Some(asset) = self.master().get_asset_nolock(name) else {
+            return;
+        };
+        if let Some(ev) = self.master().mut_get_asset_event_nolock(asset.id) {
+            ev.ctime = simtime;
+            ev.update_time = hako_get_clock();
         }
-#endif
-    private:
-        HakoAssetControllerImpl() {}
-        bool feedback(const std::string& asset_name, bool isOk, HakoSimulationStateType exp_state);
-        std::shared_ptr<data::HakoMasterData> master_data_;
-        std::shared_ptr<hako::core::rpc::HakoInternalRpc> rpc_;
-    };
+    }
+
+    fn get_worldtime(&self) -> HakoTimeType {
+        self.master().ref_time_nolock().current
+    }
+
+    fn get_min_asset_time(&self) -> HakoTimeType {
+        let mut asset_times = Vec::new();
+        self.master().get_asset_times(&mut asset_times);
+        if asset_times.is_empty() {
+            return 0;
+        }
+        let mut min_time = i64::MAX;
+        for t in asset_times {
+            if t < min_time {
+                min_time = t;
+            }
+        }
+        min_time
+    }
+
+    fn start_feedback(&mut self, asset_name: &str, is_ok: bool) -> bool {
+        hako_log("INFO", file!(), line!(), "Asset",
+            &format!("start feedbak: asset: {asset_name} {is_ok}"));
+        self.feedback(asset_name, is_ok, HakoSimulationStateType::Runnable)
+    }
+
+    fn stop_feedback(&mut self, asset_name: &str, is_ok: bool) -> bool {
+        hako_log("INFO", file!(), line!(), "Asset",
+            &format!("stop feedbak: asset: {asset_name} {is_ok}"));
+        self.feedback(asset_name, is_ok, HakoSimulationStateType::Stopping)
+    }
+
+    fn reset_feedback(&mut self, asset_name: &str, is_ok: bool) -> bool {
+        hako_log("INFO", file!(), line!(), "Asset",
+            &format!("reset feedbak: asset: {asset_name} {is_ok}"));
+        self.feedback(asset_name, is_ok, HakoSimulationStateType::Resetting)
+    }
+
+    fn create_pdu_channel(&mut self, channel_id: HakoPduChannelIdType, pdu_size: usize) -> bool {
+        hako_log("INFO", file!(), line!(), "Asset",
+            &format!("create pdu channel: channel_id= {channel_id} pdu_size={pdu_size}"));
+        self.master().get_pdu_data().create_channel(channel_id, pdu_size)
+    }
+
+    fn create_pdu_lchannel(
+        &mut self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_size: usize,
+    ) -> bool {
+        hako_log("INFO", file!(), line!(), "Asset",
+            &format!(
+                "create pdu lchannel: robo_name={robo_name} channel_id= {channel_id} pdu_size={pdu_size}"
+            ));
+        // `create_pdu_data()` requires a mutable view; route through a
+        // `&mut` so `create_local_channel(&mut self)` can attach its channel.
+        let master = self.master();
+        master.get_pdu_data_mut().create_local_channel(robo_name, channel_id, pdu_size)
+    }
+
+    fn get_pdu_channel(&self, robo_name: &str, channel_id: HakoPduChannelIdType) -> HakoPduChannelIdType {
+        self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id)
+    }
+
+    fn is_pdu_dirty(&self, asset_name: &str, robo_name: &str, channel_id: HakoPduChannelIdType) -> bool {
+        let Some(asset) = self.master().get_asset_nolock(asset_name) else {
+            return false;
+        };
+        let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
+        if real_id >= 0 {
+            self.master().get_pdu_data().is_pdu_dirty(asset.id, real_id)
+        } else {
+            hako_log("ERROR", file!(), line!(), "Asset",
+                &format!("is_pdu_dirty: can not find pdu channel: robo_name={robo_name} channel_id={channel_id}"));
+            false
+        }
+    }
+
+    fn write_pdu(
+        &self,
+        asset_name: &str,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *const u8,
+        len: usize,
+    ) -> bool {
+        let Some(_asset) = self.master().get_asset_nolock(asset_name) else {
+            return false;
+        };
+        let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
+        if real_id >= 0 {
+            self.master().get_pdu_data().write_pdu_nolock(real_id, pdu_data, len)
+        } else {
+            hako_log("ERROR", file!(), line!(), "Asset",
+                &format!("write_pdu: can not find pdu channel: robo_name={robo_name} channel_id={channel_id}"));
+            false
+        }
+    }
+
+    fn write_pdu_for_external(
+        &self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *const u8,
+        len: usize,
+    ) -> bool {
+        let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
+        if real_id >= 0 {
+            self.master().get_pdu_data().write_pdu_nolock(real_id, pdu_data, len)
+        } else {
+            hako_log("ERROR", file!(), line!(), "Asset",
+                &format!("write_pdu_for_external: can not find pdu channel: robo_name={robo_name} channel_id={channel_id}"));
+            false
+        }
+    }
+
+    fn read_pdu(
+        &self,
+        asset_name: &str,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *mut u8,
+        len: usize,
+    ) -> bool {
+        let Some(_asset) = self.master().get_asset_nolock(asset_name) else {
+            return false;
+        };
+        let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
+        if real_id >= 0 {
+            self.master().get_pdu_data().read_pdu_nolock(real_id, pdu_data, len)
+        } else {
+            hako_log("ERROR", file!(), line!(), "Asset",
+                &format!("read_pdu: can not find pdu channel: robo_name={robo_name} channel_id={channel_id}"));
+            false
+        }
+    }
+
+    fn read_pdu_for_external(
+        &self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *mut u8,
+        len: usize,
+    ) -> bool {
+        let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
+        if real_id >= 0 {
+            self.master().get_pdu_data().read_pdu_nolock(real_id, pdu_data, len)
+        } else {
+            hako_log("ERROR", file!(), line!(), "Asset",
+                &format!("read_pdu_for_external: can not find pdu channel: robo_name={robo_name} channel_id={channel_id}"));
+            false
+        }
+    }
+
+    fn notify_read_pdu_done(&self, asset_name: &str) {
+        let Some(asset) = self.master().get_asset_nolock(asset_name) else {
+            return;
+        };
+        self.master().get_pdu_data().notify_read_pdu_done(asset.id);
+    }
+
+    fn notify_write_pdu_done(&self, asset_name: &str) {
+        let Some(asset) = self.master().get_asset_nolock(asset_name) else {
+            return;
+        };
+        self.master().get_pdu_data().notify_write_pdu_done(asset.id);
+    }
+
+    fn is_pdu_sync_mode(&self, asset_name: &str) -> bool {
+        let Some(asset) = self.master().get_asset_nolock(asset_name) else {
+            return false;
+        };
+        self.master().get_pdu_data().is_pdu_sync_mode(asset.id)
+    }
+
+    fn is_simulation_mode(&self) -> bool {
+        self.master().get_pdu_data().is_simulation_mode()
+    }
+
+    fn is_pdu_created(&self) -> bool {
+        self.master().get_pdu_data().is_pdu_created()
+    }
+
+    fn write_pdu_nolock(
+        &self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *const u8,
+        len: usize,
+    ) -> bool {
+        let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
+        if real_id >= 0 {
+            self.master().get_pdu_data().write_pdu_nolock(real_id, pdu_data, len)
+        } else {
+            false
+        }
+    }
+
+    fn read_pdu_nolock(
+        &self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *mut u8,
+        len: usize,
+    ) -> bool {
+        let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
+        if real_id >= 0 {
+            self.master().get_pdu_data().read_pdu_nolock(real_id, pdu_data, len)
+        } else {
+            false
+        }
+    }
 }
 
-#endif /* _HAKO_ASSET_IMPL_HPP_ */
+// Silence unused constant warning; retained for parity with the C++ header.
+const _HAKO_DATA_MAX_ASSET_NUM: usize = HAKO_DATA_MAX_ASSET_NUM;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asset_callbacks_default_is_null() {
+        let cb = AssetCallbacks::default();
+        assert_eq!(cb.start as usize, 0);
+        assert_eq!(cb.stop as usize, 0);
+        assert_eq!(cb.reset as usize, 0);
+    }
+
+    #[test]
+    fn event_into_mapping() {
+        // Verify the Into mapping stays aligned with the C++ enum.
+        let a: HakoSimulationAssetEventType = HakoAssetEventType::None.into();
+        assert_eq!(a, HakoSimulationAssetEventType::None);
+        let b: HakoSimulationAssetEventType = HakoAssetEventType::Start.into();
+        assert_eq!(b, HakoSimulationAssetEventType::Start);
+        let c: HakoSimulationAssetEventType = HakoAssetEventType::Stop.into();
+        assert_eq!(c, HakoSimulationAssetEventType::Stop);
+        let d: HakoSimulationAssetEventType = HakoAssetEventType::Reset.into();
+        assert_eq!(d, HakoSimulationAssetEventType::Reset);
+        let e: HakoSimulationAssetEventType = HakoAssetEventType::Error.into();
+        assert_eq!(e, HakoSimulationAssetEventType::Error);
+    }
+}
