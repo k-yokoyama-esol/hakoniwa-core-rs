@@ -6,14 +6,14 @@
 //!
 //! This module is a private implementation detail of the C++ port tree. It
 //! reuses `HakoFlockWaitError` produced by
-//! `crate::hako::utils::hako_share::h_impl::hako_flock_wait`, which is the
+//! `crate::hako::utils::hako_share::r#impl::hako_flock_wait`, which is the
 //! error the C++ acquire loop surfaces when a bounded wait elapses.
 //!
 //! The low-level fd operations (`open`, `pwrite`, `pread`, `ftruncate`,
 //! `fstat`) are performed with the `libc` crate directly.
 
 use crate::config::HAKO_CONFIG_MAX_SEM;
-use crate::hako::utils::hako_share::h_impl::hako_flock_wait::{
+use crate::hako::utils::hako_share::r#impl::hako_flock_wait::{
     hako_flock_wait_checkpoint, hako_flock_wait_is_enabled, hako_flock_wait_now_ms, HakoFlockWaitError,
     HakoFlockWaitErrorType,
 };

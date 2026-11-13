@@ -34,10 +34,10 @@ fn log_dbg(msg: impl std::fmt::Display) {
 }
 
 use crate::hako::utils::hako_config_loader::hako_config_load;
-use crate::hako::utils::hako_share::h_impl::hako_mmap::{
+use crate::hako::utils::hako_share::r#impl::hako_mmap::{
     HakoMmapObjectType, hako_mmap_close, hako_mmap_create, hako_mmap_destroy, hako_mmap_open,
 };
-use crate::hako::utils::hako_share::h_impl::hako_sem_flock;
+use crate::hako::utils::hako_share::r#impl::hako_sem_flock;
 
 /// Magic constant embedded in the shared-memory header (C++ `HAKO_SHM_MAGIC`).
 pub const HAKO_SHM_MAGIC: u32 = 0x4841_4B4F;

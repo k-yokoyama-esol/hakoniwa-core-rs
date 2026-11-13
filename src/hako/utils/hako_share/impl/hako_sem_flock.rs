@@ -32,16 +32,16 @@ use std::time::Duration;
 use crate::config::*;
 use crate::hako_assert;
 use crate::hako::utils::hako_config_loader::hako_config_load;
-use crate::hako::utils::hako_share::h_impl::hako_flock::{
+use crate::hako::utils::hako_share::r#impl::hako_flock::{
     create_with_size as hako_flock_create_with_size, open as hako_flock_open, HakoFlockObject,
 };
-use crate::hako::utils::hako_share::h_impl::hako_flock_wait::{
+use crate::hako::utils::hako_share::r#impl::hako_flock_wait::{
     hako_flock_wait_checkpoint, hako_flock_wait_now_ms,
 };
-use crate::hako::utils::hako_share::h_impl::hako_master_lock_helpers::{
+use crate::hako::utils::hako_share::r#impl::hako_master_lock_helpers::{
     MasterLockHealth, MasterLockState, MasterLockUnknownCause,
 };
-use crate::hako::utils::hako_share::h_impl::hako_process_identity::{
+use crate::hako::utils::hako_share::r#impl::hako_process_identity::{
     hako_check_process_identity, HakoProcessIdentity, HakoProcessIdentityStatus,
 };
 
@@ -690,7 +690,7 @@ pub fn master_lock(sem_id: i32) {
             flock.release();
             if inspection.health == MasterLockHealth::Unknown
                 && inspection.unknown_cause == MasterLockUnknownCause::Identity
-                && crate::hako::utils::hako_share::h_impl::hako_flock_wait::hako_flock_wait_is_enabled()
+                && crate::hako::utils::hako_share::r#impl::hako_flock_wait::hako_flock_wait_is_enabled()
             {
                 sleep_20ms();
                 continue;
@@ -915,8 +915,8 @@ pub fn inspect_master_lock(timeout_ms: u32, force_wait: bool) -> MasterLockInspe
     let mut guard = flock_guard();
     let flock = guard.as_mut().expect("flock loaded");
     if force_wait {
-        crate::hako::utils::hako_share::h_impl::hako_flock_wait::HakoFlockWaitScope::new(
-            crate::hako::utils::hako_share::h_impl::hako_flock_wait::HakoFlockWaitOptions {
+        crate::hako::utils::hako_share::r#impl::hako_flock_wait::HakoFlockWaitScope::new(
+            crate::hako::utils::hako_share::r#impl::hako_flock_wait::HakoFlockWaitOptions {
                 timeout_ms,
                 interrupted: None,
             },
@@ -958,7 +958,7 @@ pub fn inspect_master_lock(timeout_ms: u32, force_wait: bool) -> MasterLockInspe
 // name helpers (re-exported from hako_master_lock_helpers)
 // ============================================================================
 
-pub use crate::hako::utils::hako_share::h_impl::hako_master_lock_helpers::{
+pub use crate::hako::utils::hako_share::r#impl::hako_master_lock_helpers::{
     master_lock_health_name, master_lock_state_name, master_lock_unknown_cause_name,
 };
 
