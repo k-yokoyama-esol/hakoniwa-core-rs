@@ -11,6 +11,10 @@ pub mod hako_asset;
 pub mod hako_extension;
 pub mod hako_master;
 pub mod hako_simevent;
+/// cxx bridge between the C++ shakoc/conductor/command layers and the Rust
+/// core controllers. The build script compiles the generated C++ header and
+/// re-exports the include path through `HAKO_CXXBRIDGE_INCLUDE_DIR`.
+pub mod hako_bridge;
 
 // Re-export the controller traits at the module root for convenience.
 pub use hako_asset::{AssetCallbacks, AssetController};
