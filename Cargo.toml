@@ -8,8 +8,12 @@ license = "MIT"
 [lib]
 name = "hakoniwa_core"
 path = "src/lib.rs"
+# `cdylib` builds the C ABI shared library (`libhakoniwa_core.so`) that the C++
+# shakoc layer links against; `rlib` keeps the Rust tests/CI building the crate.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+cxx = { version = "1.0", features = ["c++17"] }
 memmap2 = "0.9"
 filelock = "0.7"
 serde = { version = "1.0", features = ["derive"] }
@@ -18,6 +22,9 @@ serde_json = "1.0"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.27", features = ["fs", "uio"] }
 libc = "0.2"
+
+[build-dependencies]
+cxx-build = "1.0"
 
 [dev-dependencies]
 tempfile = "3.8"

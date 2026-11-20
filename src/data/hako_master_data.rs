@@ -349,9 +349,12 @@ impl HakoMasterData {
         }
         let mut id: HakoAssetIdType = -1;
         self.lock();
-        if *self.ref_state_nolock() == HakoSimulationStateType::Stopped
-            && self.get_asset_nolock(name).is_none()
-            && unsafe { (*self.master_datap).asset_num as usize } < HAKO_DATA_MAX_ASSET_NUM
+        let st = *self.ref_state_nolock();
+        let name_reg = self.get_asset_nolock(name).is_some();
+        let count = unsafe { (*self.master_datap).asset_num as usize };
+        if st == HakoSimulationStateType::Stopped
+            && !name_reg
+            && count < HAKO_DATA_MAX_ASSET_NUM
         {
             for i in 0..HAKO_DATA_MAX_ASSET_NUM {
                 if unsafe { (*self.master_datap).assets[i].asset_type } == HakoAssetType::Unknown {

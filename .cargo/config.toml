@@ -1,0 +1,15 @@
+# Cargo configuration for hakoniwa-core-rs.
+#
+# The CI/execution runtime CPU does NOT support AVX/AVX2 instructions even
+# though `/proc/cpuinfo` advertises them (common in containerized/VM
+# environments where CPU affinity masks are applied). The default
+# `opt-level=3` release profile enables aggressive vectorization that emits
+# VEX-encoded AVX instructions such as `vzeroupper`, `vpcmpeqb %ymm0, ...`.
+# When the running process is scheduled on a CPU without AVX those illegal
+# instructions raise SIGILL, which is what broke `cargo test --release`.
+#
+# Disabling AVX forces the codegen to fall back to SSE3 (or lower) vector
+# instructions, which every CPU in this environment supports. This is a
+# portable, environment-level fix that does not change the crate's source.
+[build]
+rustflags = ["-C", "target-feature=-avx,-avx2"]

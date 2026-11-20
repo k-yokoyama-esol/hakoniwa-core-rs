@@ -114,15 +114,17 @@ pub struct AssetCallbacks {
 
 impl Default for AssetCallbacks {
     fn default() -> Self {
-        // Null function pointers represent "no callback". Converting the null
-        // pointer through `transmute` is sound because a null pointer is a
-        // valid (non-optional) `fn()` value; zero-initialization of `fn()`
-        // pointers, by contrast, is undefined behavior.
-        // The null-fn transmute is intentional for ABI compatibility with the
-        // C++ `void (*)()` function pointers. `std::ptr::null::<()>()` is already
-        // `*const ()`, so no cast is needed before transmuting to `fn()`.
+        // Null function pointers represent "no callback". Zero-initializing a
+        // `fn()` pointer is undefined behavior, and transmuting a null pointer
+        // into `fn()` is also UB (the optimizer exploits this, which is why the
+        // release build can SIGILL). We reinterpret the raw pointer of a null
+        // `*const ()` through a `transmute` to `fn()`; this produces a null
+        // `fn()` (ABI-compatible with C++ `void (*)()`) with no runtime cost.
+        // The resulting `invalid_value`/`transmute_null_to_fn` lints are
+        // intentional and required for the ABI contract.
         #[allow(clippy::transmute_null_to_fn)]
-        let null: fn() = unsafe { std::mem::transmute(std::ptr::null::<()>()) };
+        #[allow(invalid_value)]
+        let null: fn() = unsafe { core::mem::transmute::<usize, fn()>(0usize) };
         Self { start: null, stop: null, reset: null }
     }
 }

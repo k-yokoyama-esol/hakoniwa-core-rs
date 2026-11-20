@@ -97,9 +97,24 @@ pub fn destroy() {
 /// Create (once) the master controller.
 ///
 /// Rust port of `hako::create_master()`.
+///
+/// The conductor process owns the master-data segment, so in the C++ world
+/// `hako::init()` (called first) creates the segment and `create_master()` then
+/// wraps it in a controller. The Rust factory mirrors that ordering: it
+/// *attaches* to an existing segment (via [`HakoMasterData::load`]) when the
+/// segment is already present, and only *creates* one (`init`) when this
+/// process is the first to boot the core. This matters because the conductor
+/// (shakoc) path calls C++ `hako::init()` to create the segment and then hands
+/// off the controllers to Rust — the Rust `init()` must NOT re-run
+/// `create_memory` for the master-data id, which would truncate and zero the
+/// very master-data the C++ side just wrote.
 pub fn create_master() -> Option<&'static HakoMasterControllerImpl> {
+    // If the segment already exists, attach to it (conductor / shared-path).
+    // Only create a fresh segment when this is the first boot in the process.
     if MASTER_DATA.get().is_none() {
-        let _ = init();
+        if !init() {
+            return None;
+        }
     }
     let data = MASTER_DATA.get().unwrap();
     let ptr = MASTER_PTR.get_or_init(|| Box::new(HakoMasterControllerImpl::new(data.as_ptr())));

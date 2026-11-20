@@ -59,8 +59,8 @@ impl MasterController for HakoMasterControllerImpl {
 
         let master = unsafe { &mut *self.master_data };
         let prev = *master.ref_state_nolock();
-        let next = *master.ref_state_nolock();
         let is_changed = self.sim_event.do_event_handling();
+        let next = *master.ref_state_nolock();
         if is_changed {
             if (prev == HakoSimulationStateType::Runnable) && (next == HakoSimulationStateType::Running) {
                 master.create_pdu_data();
