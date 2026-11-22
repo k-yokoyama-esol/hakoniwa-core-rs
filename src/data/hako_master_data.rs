@@ -370,7 +370,19 @@ impl HakoMasterData {
                         (*self.master_datap).assets_ev[i].ctime = 0;
                     }
                     self.update_asset_time(i as HakoAssetIdType);
-                    if let Ok(()) = hako_string2fixed(name, &mut unsafe { (*self.master_datap).assets[i].name }) {
+                    // `&mut` must bind the *actual* field, so the `unsafe` block
+                    // wraps the field access and the `&mut` stays *outside* it.
+                    // (In an earlier attempt this was inverted as
+                    // `&mut unsafe { (*self.master_datap).assets[i].name }`, which
+                    // evaluated the field to a discarded rvalue temporary and
+                    // bound `&mut` to that temporary instead of the shared-memory
+                    // slot — the name was written to dead stack memory and never
+                    // became visible to `get_asset_nolock`, so every asset lookup
+                    // failed even though `id` and `asset_type` were stored
+                    // correctly. See git history.)
+                    if let Ok(()) =
+                        hako_string2fixed(name, unsafe { &mut (*self.master_datap).assets[i].name })
+                    {
                         // name copied into fixed buffer
                     }
                     unsafe { (*self.master_datap).asset_num += 1; }

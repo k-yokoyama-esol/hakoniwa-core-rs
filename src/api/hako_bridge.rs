@@ -146,7 +146,9 @@ mod ffi {
         fn asset_get_pdu_channel(asset: &Asset, robo_name: &str, channel_id: i32) -> i32;
         fn asset_is_pdu_dirty(asset: &Asset, asset_name: &str, robo_name: &str, channel_id: i32) -> bool;
         unsafe fn asset_write_pdu(asset: &Asset, asset_name: &str, robo_name: &str, channel_id: i32, pdu_data: *const u8, len: usize) -> bool;
+        unsafe fn asset_write_pdu_for_external(asset: &Asset, robo_name: &str, channel_id: i32, pdu_data: *const u8, len: usize) -> bool;
         unsafe fn asset_read_pdu(asset: &Asset, asset_name: &str, robo_name: &str, channel_id: i32, pdu_data: *mut u8, len: usize) -> bool;
+        unsafe fn asset_read_pdu_for_external(asset: &Asset, robo_name: &str, channel_id: i32, pdu_data: *mut u8, len: usize) -> bool;
         unsafe fn asset_write_pdu_nolock(asset: &Asset, robo_name: &str, channel_id: i32, pdu_data: *const u8, len: usize) -> bool;
         unsafe fn asset_read_pdu_nolock(asset: &Asset, robo_name: &str, channel_id: i32, pdu_data: *mut u8, len: usize) -> bool;
         fn asset_notify_read_pdu_done(asset: &Asset, asset_name: &str);
@@ -377,6 +379,16 @@ fn asset_write_pdu(
     unsafe { (&*asset.0).write_pdu(asset_name, robo_name, channel_id, pdu_data, len) }
 }
 
+fn asset_write_pdu_for_external(
+    asset: &Asset,
+    robo_name: &str,
+    channel_id: i32,
+    pdu_data: *const u8,
+    len: usize,
+) -> bool {
+    unsafe { (&*asset.0).write_pdu_for_external(robo_name, channel_id, pdu_data, len) }
+}
+
 fn asset_read_pdu(
     asset: &Asset,
     asset_name: &str,
@@ -386,6 +398,16 @@ fn asset_read_pdu(
     len: usize,
 ) -> bool {
     unsafe { (&*asset.0).read_pdu(asset_name, robo_name, channel_id, pdu_data, len) }
+}
+
+fn asset_read_pdu_for_external(
+    asset: &Asset,
+    robo_name: &str,
+    channel_id: i32,
+    pdu_data: *mut u8,
+    len: usize,
+) -> bool {
+    unsafe { (&*asset.0).read_pdu_for_external(robo_name, channel_id, pdu_data, len) }
 }
 
 fn asset_write_pdu_nolock(

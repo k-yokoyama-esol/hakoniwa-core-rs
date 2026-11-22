@@ -62,7 +62,7 @@ pub const HAKO_SHARED_MEMORY_BASE_ID: i32 = 0x00FF;
 pub const HAKO_SHARED_MEMORY_ID_0: i32 = HAKO_SHARED_MEMORY_BASE_ID;
 /// Shared-memory id 1 (PDU data).
 #[allow(unused)]
-pub const HAKO_SHARED_MEMORY_ID_1: i32 = HAKO_SHARED_MEMORY_BASE_ID;
+pub const HAKO_SHARED_MEMORY_ID_1: i32 = 0x1 + HAKO_SHARED_MEMORY_BASE_ID;
 /// Shared-memory id 2 (recv-event extension).
 #[allow(unused)]
 pub const HAKO_SHARED_MEMORY_ID_2: i32 = 0x2 + HAKO_SHARED_MEMORY_BASE_ID;

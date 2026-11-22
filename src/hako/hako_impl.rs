@@ -109,11 +109,45 @@ pub fn destroy() {
 /// `create_memory` for the master-data id, which would truncate and zero the
 /// very master-data the C++ side just wrote.
 pub fn create_master() -> Option<&'static HakoMasterControllerImpl> {
-    // If the segment already exists, attach to it (conductor / shared-path).
-    // Only create a fresh segment when this is the first boot in the process.
+    // If the segment already exists (the conductor process owns it and
+    // created it via C++ `hako::init()`), attach to it. Only create a fresh
+    // segment when this is the first boot in the process.
     if MASTER_DATA.get().is_none() {
-        if !init() {
-            return None;
+        match hako_config_load() {
+            Ok(config) => {
+                let mut data = Box::new(HakoMasterData::new());
+                let shm_type = config.param.as_ref()
+                    .and_then(|p| p.get("shm_type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("shm");
+                match data.load(shm_type) {
+                    Ok(true) => {
+                        // Attach succeeded: register the master-data so the
+                        // controller (and logger) can see it. Note we do NOT
+                        // call `init()` here — `create_memory()` would truncate
+                        // and zero the segment the C++ side already wrote.
+                        if MASTER_DATA.set(data).is_err() {
+                            return None;
+                        }
+                    }
+                    _ => {
+                        println!(
+                            "hako::create_master() cannot attach to shared memory; creating a new segment"
+                        );
+                        // Attach failed and this is the first boot: create the
+                        // fresh segment via `init()`.
+                        if !init() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                // No config available: create a fresh segment.
+                if !init() {
+                    return None;
+                }
+            }
         }
     }
     let data = MASTER_DATA.get().unwrap();

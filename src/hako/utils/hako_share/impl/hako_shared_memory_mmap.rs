@@ -245,7 +245,6 @@ impl SharedMemoryMmap {
         }
 
         let sem_id = hako_sem_flock::create(key);
-        eprintln!("DEBUG create_memory key={} sem_id={}", key, sem_id);
         if sem_id < 0 {
             unsafe { hako_mmap_destroy(mmap_obj) };
             return Err(SharedMemoryError::SizeOverflow { key, size });
