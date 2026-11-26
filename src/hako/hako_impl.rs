@@ -149,6 +149,34 @@ pub fn create_master() -> Option<&'static HakoMasterControllerImpl> {
                 }
             }
         }
+    } else {
+        // Re-entry after `hako::destroy()`: the C++ side only re-invokes this
+        // factory once `hako::init()` has torn down and re-created the
+        // master-data segment (a fresh backing file, zeroed by C++
+        // `HakoMasterData::init`). The OnceLock wrapper still maps the *old*
+        // (now unlinked) segment, so re-attach to the current backing file and
+        // re-zero it in place, exactly mirroring the C++ re-init path. Every
+        // controller holds a `*mut HakoMasterData` to this same wrapper, so
+        // updating the wrapper in place refreshes all of them at once.
+        let data = MASTER_DATA.get().unwrap();
+        // SAFETY: the conductor thread is stopped before `hako::destroy()`
+        // returns, so this re-init runs single-threaded; `HakoMasterData` is
+        // `unsafe impl Send + Sync` with mutation serialized by the master
+        // lock, and the wrapper `Box` is never moved or dropped.
+        let master = unsafe { &mut *data.as_ptr() };
+        let shm_type = match hako_config_load() {
+            Ok(config) => config
+                .param
+                .as_ref()
+                .and_then(|p| p.get("shm_type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("shm")
+                .to_string(),
+            Err(_) => master.get_shm_type().to_string(),
+        };
+        if master.init(&shm_type).is_err() {
+            return None;
+        }
     }
     let data = MASTER_DATA.get().unwrap();
     let ptr = MASTER_PTR.get_or_init(|| Box::new(HakoMasterControllerImpl::new(data.as_ptr())));

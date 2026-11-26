@@ -297,11 +297,13 @@ fn inspect_locked(handle: &HakoFlockObject) -> MasterLockInspection {
         reason: String::new(),
     };
 
-    if !handle.read_bytes(0, &mut result.counter.to_ne_bytes()) {
+    let mut counter_bytes = [0u8; mem::size_of::<i32>()];
+    if !handle.read_bytes(0, &mut counter_bytes) {
         result.unknown_cause = MasterLockUnknownCause::Corrupt;
         result.reason = "master lock counter cannot be read".to_string();
         return result;
     }
+    result.counter = i32::from_ne_bytes(counter_bytes);
 
     let mut metadata = master_lock_metadata {
         magic: 0,

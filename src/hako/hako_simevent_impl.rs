@@ -100,6 +100,17 @@ impl HakoSimulationEventController {
     }
 
     fn publish_event_nolock(&self, event: HakoAssetEventType) {
+        // FIX_PDU_CREATE_TIMING: the client polls `is_pdu_created()` when it
+        // receives `Start`, so the master PDU (asset_num) must be created
+        // *before* any event is published; otherwise an asset sees
+        // "Start arrived before PDU creation". This must happen exactly once,
+        // before the loop: `create()` re-allocates and zeroes the whole ID_1
+        // region, so calling it per-asset would wipe PDU data that an asset
+        // already wrote after receiving its `Start` earlier in this same loop.
+        // Mirrors the C++ `publish_event_nolock()` guard.
+        if event == HakoAssetEventType::Start {
+            self.master().create_pdu_data();
+        }
         for i in 0..HAKO_DATA_MAX_ASSET_NUM {
             let id = i as HakoAssetIdType;
             let entry = match self.master().get_asset(id) {
@@ -118,7 +129,10 @@ impl HakoSimulationEventController {
                             rpc::notify(self.master_data, id, event);
                         }
                     }
-                    HakoAssetEventType::Start | HakoAssetEventType::Stop => {
+                    HakoAssetEventType::Start => {
+                        rpc::notify(self.master_data, id, event);
+                    }
+                    HakoAssetEventType::Stop => {
                         rpc::notify(self.master_data, id, event);
                     }
                     HakoAssetEventType::Error => {
@@ -267,7 +281,18 @@ impl HakoSimulationEventController {
     fn do_event_handling_timeout_nolock(&self, error_assets: &mut Vec<HakoAssetIdType>) {
         for idx in 0..HAKO_DATA_MAX_ASSET_NUM {
             let id = idx as HakoAssetIdType;
-            if self.master().is_asset_timeout_nolock(id) {
+            // Guard on a *registered* asset only, mirroring the C++
+            // `do_event_handling_timeout_nolock` `if (asset_ev != nullptr)`
+            // check. Unregistered slots have `update_time == 0`, and since
+            // `hako_clock_is_timeout` computes `(check_time + timeout) <=
+            // wall_clock`, an unregistered slot would report as timed out
+            // on the very first call. Without this guard the conductor
+            // collects every empty slot as "error" and enters the Error
+            // state immediately after start, before any asset ever
+            // receives Start.
+            if self.master().get_asset_event_nolock(id).is_some()
+                && self.master().is_asset_timeout_nolock(id)
+            {
                 let state = *self.master().ref_state_nolock();
                 hako_log("ERROR", file!(), line!(), "Simevent",
                     &format!("ERROR: timeout asset_id={id} stated={state:?}"));

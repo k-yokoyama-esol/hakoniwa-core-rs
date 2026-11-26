@@ -63,7 +63,12 @@ impl MasterController for HakoMasterControllerImpl {
         let next = *master.ref_state_nolock();
         if is_changed {
             if (prev == HakoSimulationStateType::Runnable) && (next == HakoSimulationStateType::Running) {
-                master.create_pdu_data();
+                // FIX_PDU_CREATE_TIMING: the PDU segment was already created
+                // (and zeroed) by `create_pdu_data()` on the Start event, so
+                // here the conductor must only attach it (`load(false)` in the
+                // C++ reference). Calling `create_pdu_data()` again would
+                // re-zero the payload while assets are already writing.
+                master.load_pdu_data();
             } else if (prev == HakoSimulationStateType::Resetting) && (next == HakoSimulationStateType::Stopped) {
                 master.lock();
                 let timeset = master.ref_time_nolock();

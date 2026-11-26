@@ -6,6 +6,7 @@ use crate::data::hako_base_data::{
     HakoPduChannelMapType, HakoTimeSetType, HakoTimeModeType,
 };
 use crate::data::hako_pdu_data::HakoPduData;
+use crate::data::hako_pdu_hooks::{fire_on_pdu_data_create, fire_on_pdu_data_reset};
 use crate::hako::core::context::hako_context::HakoContext;
 use crate::hako::utils::hako_clock::{hako_clock_is_timeout, hako_get_clock};
 use crate::hako::utils::hako_string::{hako_fixed2string, hako_string2fixed};
@@ -21,9 +22,9 @@ use crate::types::hako_types::{
 pub use crate::config::HAKO_DATA_MAX_ASSET_NUM;
 
 /// Shared-memory id 0 (master data), matching C++ `HAKO_SHARED_MEMORY_ID_0`.
-pub const HAKO_SHARED_MEMORY_ID_0: i32 = 0;
+pub const HAKO_SHARED_MEMORY_ID_0: i32 = 255;
 /// Shared-memory id 1 (PDU data), matching C++ `HAKO_SHARED_MEMORY_ID_1`.
-pub const HAKO_SHARED_MEMORY_ID_1: i32 = 1;
+pub const HAKO_SHARED_MEMORY_ID_1: i32 = 256;
 
 /// PDU metadata for shared memory.
 ///
@@ -583,7 +584,12 @@ impl HakoMasterData {
     /// Reset the PDU region (clear channels / maps).
     ///
     /// Mirrors the C++ `destroy_pdu_data()` without releasing the segment.
+    /// The C++ reference fires `master_ext_->on_pdu_data_reset()` *before*
+    /// `pdu_datap_->reset()` (`hako_master_data.hpp`), which clears the
+    /// service-protocol run flags for the run being torn down; fire the
+    /// registered C++ hook at the same point.
     pub fn destroy_pdu_data(&mut self) {
+        fire_on_pdu_data_reset();
         if let Some(pdu) = self.pdu.as_mut() {
             pdu.reset();
         }
@@ -591,10 +597,27 @@ impl HakoMasterData {
 
     /// (Re)build the PDU channel table to match the current asset count.
     ///
-    /// Mirrors the C++ `create_pdu_data()`.
+    /// Mirrors the C++ `create_pdu_data()`. The C++ reference fires
+    /// `master_ext_->on_pdu_data_create()` inside `HakoPduData::create()`
+    /// after the payload region is zeroed (`hako_pdu_data.hpp`), bumping
+    /// `run_generation` and clearing the previous run's service flags; fire
+    /// the registered C++ hook at the same point (after `create()` returns).
     pub fn create_pdu_data(&mut self) {
         if let Some(pdu) = self.pdu.as_mut() {
             pdu.create(unsafe { (*self.master_datap).asset_num });
+        }
+        fire_on_pdu_data_create();
+    }
+
+    /// Attach the PDU payload region without zeroing it.
+    ///
+    /// Mirrors the C++ `get_pdu_data()->load(false)` on the Runnable->Running
+    /// transition under `FIX_PDU_CREATE_TIMING`: the segment was already
+    /// created (and zeroed) by `create_pdu_data()` on the Start event, so the
+    /// conductor must only map it here — re-creating it would wipe live data.
+    pub fn load_pdu_data(&mut self) {
+        if let Some(pdu) = self.pdu.as_mut() {
+            pdu.load();
         }
     }
 

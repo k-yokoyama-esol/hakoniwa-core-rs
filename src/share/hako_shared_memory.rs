@@ -15,8 +15,8 @@
 use memmap2::MmapMut;
 use std::fs::OpenOptions;
 
-use crate::config::HAKO_SHARED_MEMORY_BASE_ID;
 use crate::hako::utils::hako_config_loader::hako_config_load;
+use crate::hako::utils::hako_share::r#impl::hako_sem_flock;
 
 /// Magic marker written into the mmap meta header (matches C++ `HAKO_SHM_MAGIC`).
 pub const HAKO_SHM_MAGIC: u32 = 0x48414B4F;
@@ -37,11 +37,13 @@ pub const SHARED_MEMORY_PAYLOAD_OFFSET: usize = 24;
 
 /// Derive the on-disk backing-file path for the mmap segment backing `id`.
 ///
-/// `id` is the Rust shared-memory id (`HAKO_SHARED_MEMORY_ID_0`/`_1`); C++ names
-/// the files by `id + HAKO_SHARED_MEMORY_BASE_ID` (0x00FF), so `mmap-0xff.bin`
-/// for master data and `mmap-0x100.bin` for PDU data.
+/// The Rust shared-memory id (`HAKO_SHARED_MEMORY_ID_0`/`_1`/`_2`) is already
+/// the mmap key: `HaloSharedMemoryID_0 = 0x00FF`, `HaloSharedMemoryID_1 = 0x100`,
+/// `HaloSharedMemoryID_2 = 0x101`. The C++ side (see `hako_shared_memory_mmap.cpp`)
+/// writes the files as `mmap-0x{key}.bin` using the id directly as the key with
+/// no further offset, so `mmap-0xff.bin` (ID_0) and `mmap-0x100.bin` (ID_1).
 fn mmap_segment_path(id: i32) -> String {
-    let key = id.saturating_add(HAKO_SHARED_MEMORY_BASE_ID);
+    let key = id;
     if let Ok(cfg) = hako_config_load() {
         if let Some(param) = cfg.param {
             if let Some(core_mmap_path) =
@@ -82,6 +84,13 @@ pub struct HakoSharedMemory {
     mmap: Option<MmapMut>,
     path: String,
     size: usize,
+    /// Semaphore id of this segment (mirrors C++ `SharedMemoryInfoType::sem_id`).
+    ///
+    /// `create_memory` allocates it via `hako_sem_flock::create` (which stamps
+    /// it into the meta header); `load_memory` reads it back from the header.
+    /// `lock_memory`/`unlock_memory` use it to take the real flock-based
+    /// master lock, exactly like the C++ `HakoSharedMemoryMmap` backend.
+    sem_id: i32,
 }
 
 impl HakoSharedMemory {
@@ -90,6 +99,7 @@ impl HakoSharedMemory {
             mmap: None,
             path: String::new(),
             size: 0,
+            sem_id: 0,
         }
     }
 
@@ -100,27 +110,37 @@ impl HakoSharedMemory {
 
         // The backing file is `size` payload bytes plus the meta header.
         let total_size = size + SHARED_MEMORY_META_HEADER_SIZE;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-
-        file.set_len(total_size as u64)?;
+        // Mirror C++ `hako_mmap_create`: create the file if missing, but only
+        // grow it when it is smaller than requested — never truncate an existing
+        // segment. On a simulation restart the conductor re-runs `create()` while
+        // the asset processes still hold this segment mapped; truncating it out
+        // from under them would fault their live mapping (SIGBUS). The caller
+        // (`HakoPduData::create`) zeroes the payload in place instead.
+        let file = OpenOptions::new().read(true).write(true).create(true).open(&path)?;
+        if file.metadata()?.len() < total_size as u64 {
+            file.set_len(total_size as u64)?;
+        }
 
         let mmap = unsafe { MmapMut::map_mut(&file)? };
         self.mmap = Some(mmap);
 
+        // Allocate the flock-based master lock for this segment, mirroring the
+        // C++ `HakoSharedMemoryMmap::create_memory` which calls
+        // `hako::utils::sem::flock::create(key)` and stamps the returned
+        // sem_id into the meta header. `flock::create` is idempotent on the
+        // shared `flock.bin` (it only resets the asset semaphores for the
+        // master segment id).
+        let sem_id = hako_sem_flock::create(id);
+        self.sem_id = sem_id;
+
         // Stamp the meta header so the C++ conductor (and any other Rust
-        // backend) can validate the file. The payload that follows is already
-        // zeroed by the freshly-truncated file.
+        // backend) can validate the file.
         let metap = self.mmap.as_mut().unwrap().as_mut_ptr() as *mut SharedMemoryMetaDataType;
         unsafe {
             (*metap).magic = HAKO_SHM_MAGIC;
             (*metap).version = HAKO_SHM_LAYOUT_VERSION;
             (*metap).shm_id = -1;
-            (*metap).sem_id = 0;
+            (*metap).sem_id = sem_id;
             (*metap).data_size = size as u64;
         }
 
@@ -175,21 +195,35 @@ impl HakoSharedMemory {
                     ),
                 ));
             }
+            // Read back the sem_id stamped by the creator (C++ conductor or a
+            // prior Rust create_memory) so lock_memory/unlock_memory take the
+            // same flock-based master lock. Mirrors C++ load_memory_shmid,
+            // which stores `info.sem_id = metap->sem_id`.
+            self.sem_id = (*metap).sem_id;
         }
 
         // The payload region begins after the 32-byte meta header.
         Ok(unsafe { base.byte_add(SHARED_MEMORY_PAYLOAD_OFFSET) })
     }
 
+    /// Acquire the flock-based master lock on this segment and return the
+    /// payload pointer (mirrors C++ `HakoSharedMemoryMmap::lock_memory`).
     pub fn lock_memory(&mut self, _id: i32) -> *mut u8 {
+        // Take the real master lock so the conductor's state machine and the
+        // assets' feedback/event paths are mutually exclusive across processes
+        // (and the compiler cannot hoist the shared-memory reads out of the
+        // conductor's tight loop, which has no other synchronization).
+        hako_sem_flock::master_lock(self.sem_id);
         match self.mmap.as_mut() {
             Some(mmap) => unsafe { mmap.as_mut_ptr().byte_add(SHARED_MEMORY_PAYLOAD_OFFSET) },
             None => std::ptr::null_mut(),
         }
     }
 
+    /// Release the flock-based master lock on this segment (mirrors C++
+    /// `HakoSharedMemoryMmap::unlock_memory`).
     pub fn unlock_memory(&self, _id: i32) {
-        // MmapMut is automatically unmapped on drop
+        hako_sem_flock::master_unlock(self.sem_id);
     }
 
     pub fn get_semid(&self, _id: i32) -> i32 {

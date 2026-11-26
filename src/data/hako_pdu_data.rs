@@ -2,13 +2,41 @@
 
 use crate::data::hako_master_data::HakoPduMetaDataType;
 use crate::types::hako_types::{HakoPduChannelIdType, HakoAssetIdType};
-use crate::config::{HAKO_PDU_CHANNEL_MAX, HAKO_DATA_MAX_ASSET_NUM, HAKO_FIXED_STRLEN_MAX};
+use crate::config::{HAKO_PDU_CHANNEL_MAX, HAKO_DATA_MAX_ASSET_NUM, HAKO_FIXED_STRLEN_MAX, HAKO_SHARED_MEMORY_ID_1};
 use crate::data::hako_base_data::HakoTimeModeType;
+use crate::hako::utils::hako_config_loader::hako_config_load;
 use crate::hako::utils::hako_string::hako_string2fixed;
+use crate::share::hako_sem_flock::{hako_flock_acquire, hako_flock_create, HakoFlockObject};
 use crate::share::hako_shared_memory::HakoSharedMemory;
 
 use std::cmp::min;
 use std::ptr;
+
+/// Path of the PDU-init lock file, mirroring the C++
+/// `get_pdu_init_lock_filepath()`: `<core_mmap_path>/pdu_init.lock`, falling
+/// back to `./pdu_init.lock` when no `core_mmap_path` is configured.
+fn pdu_init_lock_filepath() -> String {
+    if let Ok(cfg) = hako_config_load() {
+        if let Some(param) = cfg.param {
+            if let Some(core_mmap_path) = param.get("core_mmap_path").and_then(|v| v.as_str()) {
+                return format!("{}/pdu_init.lock", core_mmap_path.trim_end_matches('/'));
+            }
+        }
+    }
+    "./pdu_init.lock".to_string()
+}
+
+/// Acquire the PDU-init flock, blocking until held. Mirrors the C++
+/// `acquire_pdu_init_lock()`; the returned guard releases the lock on drop.
+/// `hako_flock_acquire` maps to `flock(2)` `LOCK_EX` (blocking), so it
+/// interoperates with the C++ asset process which takes the same lock in
+/// `HakoPduData::load()`. A transient acquire error is ignored (best-effort
+/// serialization; the segment create below is still correct).
+fn acquire_pdu_init_lock() -> HakoFlockObject {
+    let mut lock = hako_flock_create(pdu_init_lock_filepath());
+    let _ = hako_flock_acquire(&mut lock);
+    lock
+}
 
 /// Maximum PDU channels per asset. Must match C++ `HAKO_PDU_CHANNEL_MAX` = 8192
 /// for binary compatibility with the master/asset process. Overridable at build
@@ -73,10 +101,10 @@ pub struct HakoPduData {
     /// The per-channel payload region (`HAKO_SHARED_MEMORY_ID_1` on the asset
     /// side; the embedded PDU region on the master side).
     pdu_: *mut u8,
-    /// The second shared-memory segment that backs `pdu_` on the asset side.
-    /// On the master side it is unused but kept for API parity so `destroy()`
-    /// and the lifetime bookkeeping match the C++ design.
-    #[allow(dead_code)]
+    /// The second shared-memory segment that backs `pdu_`. On the master side
+    /// this is the `HaloSharedMemoryID_1` payload region that `create()`
+    /// allocates and zeroes so the asset side can `mmap` it. Kept for API
+    /// parity with the C++ design (the C++ `HaloPduData` holds `asset_shmp_`).
     asset_shmp: HakoSharedMemory,
     /// Memoized `(robo_name, channel_id) -> index` lookups.
     channel_cache: std::sync::Mutex<ChannelCache>,
@@ -94,7 +122,6 @@ impl HakoPduData {
 
     /// Total payload size of the currently-configured channels.
     #[inline]
-    #[allow(dead_code)]
     fn pdu_total_size(&self) -> u64 {
         if self.pdu_meta_data.is_null() {
             return 0;
@@ -224,45 +251,114 @@ impl HakoPduData {
         -1
     }
 
-    /// (Re)build the PDU channel table to match `asset_num`.
+    /// (Re)build the PDU channel table and (re)allocate the payload segment.
     ///
-    /// Rust port of the C++ `HakoPduData::create`. The full C++ implementation
-    /// allocates a fresh `HAKO_SHARED_MEMORY_ID_1` segment via a per-process
-    /// flock and zeroes it; here we keep just the in-place bookkeeping that the
-    /// master-data layer relies on (setting the mode and per-channel offsets
-    /// from the stored sizes) so `create_pdu_data()` is callable without a
-    /// second shared-memory segment.
+    /// Rust port of the C++ `HakoPduData::create`. Under the PDU-init flock it
+    /// (re)creates the `HAKO_SHARED_MEMORY_ID_1` backing segment sized to the
+    /// sum of the channel sizes, records the asset count and per-channel
+    /// offsets, zeroes the payload region, and points `pdu_` at it so the
+    /// conductor-side `read/write_pdu_nolock` operate on the same bytes the
+    /// asset processes `mmap`. Because the build defines `FIX_PDU_CREATE_TIMING`
+    /// (see `cmake-options/default-cmake-options.cmake`), the C++ reference
+    /// always re-allocates and re-zeroes on every start — so we do too, rather
+    /// than short-circuiting when `pdu_` is already set.
     pub fn create(&mut self, asset_num: u32) {
         if self.pdu_meta_data.is_null() {
             return;
         }
-        // Reset the channel offset table so offsets accumulate from zero, then
-        // record the asset count and asset-queued mode — mirroring the C++
-        // body that sets `pdu_meta_data->mode = HakoTimeMode_Asset`.
-        let mut off: u64 = 0;
-        for i in 0..HAKO_PDU_CHANNEL_MAX {
-            let size = unsafe { (*self.pdu_meta_data).channel[i].size };
-            unsafe {
-                (*self.pdu_meta_data).channel[i].offset = off;
-            }
-            off += size;
+        // Serialize against the asset processes' `load()` on the same segment.
+        let _init_lock = acquire_pdu_init_lock();
+
+        unsafe {
+            (*self.pdu_meta_data).mode = HakoTimeModeType::Asset;
+        }
+
+        let total_size = self.pdu_total_size();
+        // `pdu_total_size` saturates to `u64::MAX` on overflow; reject that and
+        // any size that cannot be represented as a native `size_t`.
+        if total_size == u64::MAX || total_size > usize::MAX as u64 {
+            return;
+        }
+        let total_size_usize = total_size as usize;
+
+        // Grow (but never truncate) the ID_1 backing segment; see
+        // `HakoSharedMemory::create_memory` for why truncation is unsafe here.
+        if self
+            .asset_shmp
+            .create_memory(HAKO_SHARED_MEMORY_ID_1, total_size_usize)
+            .is_err()
+        {
+            return;
+        }
+        let datap = self.asset_shmp.lock_memory(HAKO_SHARED_MEMORY_ID_1);
+        if datap.is_null() {
+            return;
         }
         unsafe {
             (*self.pdu_meta_data).asset_num = asset_num as i32;
-            (*self.pdu_meta_data).mode = HakoTimeModeType::Asset;
+            let mut off: u64 = 0;
+            for i in 0..HAKO_PDU_CHANNEL_MAX {
+                (*self.pdu_meta_data).channel[i].offset = off;
+                off += (*self.pdu_meta_data).channel[i].size;
+            }
+            // Zero the whole payload region so a fresh start (and a restart,
+            // where the file is reused rather than truncated) begins clean.
+            ptr::write_bytes(datap, 0, total_size_usize);
         }
+        self.asset_shmp.unlock_memory(HAKO_SHARED_MEMORY_ID_1);
+
+        self.pdu_ = datap;
+        self.rebuild_channel_index();
     }
 
-    /// Clear per-channel busy flags and sync state without releasing the segment.
+    /// Attach the `HAKO_SHARED_MEMORY_ID_1` payload region without zeroing it.
     ///
-    /// Rust port of the C++ `HakoPduData::reset`. The C++ form zeroes the whole
-    /// `HAKO_SHARED_MEMORY_ID_1` region under a flock; here we reset the fields in
-    /// the shared `pdu_meta_data` that the master loop reads, which is what
-    /// `destroy_pdu_data()` needs.
+    /// Rust port of the C++ `HakoPduData::load`. Under the PDU-init flock it
+    /// returns immediately when `pdu_` is already mapped; otherwise it maps the
+    /// existing segment (created by `create()`) and points `pdu_` at it. Unlike
+    /// `create()` this never zeroes the payload, so the conductor can safely
+    /// (re)attach on the Runnable->Running transition (`FIX_PDU_CREATE_TIMING`)
+    /// after assets have already begun writing PDU data.
+    pub fn load(&mut self) -> bool {
+        if self.pdu_meta_data.is_null() {
+            return false;
+        }
+        let _init_lock = acquire_pdu_init_lock();
+        if !self.pdu_.is_null() {
+            return true;
+        }
+        let total_size = self.pdu_total_size();
+        if total_size == u64::MAX || total_size > usize::MAX as u64 {
+            return false;
+        }
+        let datap = match self
+            .asset_shmp
+            .load_memory(HAKO_SHARED_MEMORY_ID_1, total_size as usize)
+        {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        self.pdu_ = datap;
+        self.rebuild_channel_index();
+        true
+    }
+
+    /// Clear per-channel busy flags, sync state, and the payload region.
+    ///
+    /// Rust port of the C++ `HakoPduData::reset`. Under the PDU-init flock it
+    /// resets the fields in the shared `pdu_meta_data` that the master loop
+    /// reads and zeroes the `HAKO_SHARED_MEMORY_ID_1` payload region in place
+    /// (the segment is reused, not released).
     pub fn reset(&mut self) {
         if self.pdu_meta_data.is_null() {
             return;
         }
+        let _init_lock = acquire_pdu_init_lock();
+        if self.pdu_.is_null() {
+            // PDU was never created; nothing to clear. Lock released on drop.
+            return;
+        }
+        let total_size = self.pdu_total_size();
         unsafe {
             (*self.pdu_meta_data).pdu_sync_asset_id = 0;
             (*self.pdu_meta_data).mode = HakoTimeModeType::Asset;
@@ -281,6 +377,9 @@ impl HakoPduData {
                 (*self.pdu_meta_data).atomic_is_dirty[i] = false;
                 (*self.pdu_meta_data).atomic_is_wbusy[i] = false;
                 (*self.pdu_meta_data).atomic_pdu_write_version[i] = 0;
+            }
+            if total_size != u64::MAX && total_size <= usize::MAX as u64 {
+                ptr::write_bytes(self.pdu_, 0, total_size as usize);
             }
         }
         self.rebuild_channel_index();
