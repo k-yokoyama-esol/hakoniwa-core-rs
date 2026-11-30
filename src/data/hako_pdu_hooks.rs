@@ -27,8 +27,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Signature of the C++ trampolines registered by `hako::init()`.
 type HookFn = extern "C" fn();
 
+/// Signature of the C++ asset-extension write trampolines registered by
+/// `hako::create_asset_controller()`. They take the real channel id.
+type WriteHookFn = extern "C" fn(i32);
+type BeforeWriteHookFn = extern "C" fn(i32) -> bool;
+
 static ON_PDU_DATA_CREATE: AtomicUsize = AtomicUsize::new(0);
 static ON_PDU_DATA_RESET: AtomicUsize = AtomicUsize::new(0);
+static ON_PDU_DATA_BEFORE_WRITE: AtomicUsize = AtomicUsize::new(0);
+static ON_PDU_DATA_WRITE: AtomicUsize = AtomicUsize::new(0);
 
 fn load_hook(slot: &AtomicUsize) -> Option<HookFn> {
     let value = slot.load(Ordering::Acquire);
@@ -51,6 +58,62 @@ pub extern "C" fn hako_rust_register_pdu_hooks(on_create: Option<HookFn>, on_res
     let reset_val = on_reset.map_or(0, |f| f as usize);
     ON_PDU_DATA_CREATE.store(create_val, Ordering::SeqCst);
     ON_PDU_DATA_RESET.store(reset_val, Ordering::SeqCst);
+}
+
+/// Register the C++ asset-extension PDU write trampolines.
+///
+/// Called from `hako::create_asset_controller()` in every asset process. The
+/// C++ reference core fires `IHakoAssetExtension::on_pdu_data_before_write` /
+/// `on_pdu_data_write` from the locking `HakoPduData::write_pdu()`; the
+/// `on_pdu_data_write` hook is what sets the recv-event `recv_flag` that
+/// `hako_asset_check_data_recv_event()` observes. The Rust locking
+/// `write_pdu()` fires these trampolines at the same points.
+#[no_mangle]
+pub extern "C" fn hako_rust_register_pdu_write_hooks(
+    on_before_write: Option<BeforeWriteHookFn>,
+    on_write: Option<WriteHookFn>,
+) {
+    let before_val = on_before_write.map_or(0, |f| f as usize);
+    let write_val = on_write.map_or(0, |f| f as usize);
+    ON_PDU_DATA_BEFORE_WRITE.store(before_val, Ordering::SeqCst);
+    ON_PDU_DATA_WRITE.store(write_val, Ordering::SeqCst);
+}
+
+fn load_write_hook(slot: &AtomicUsize) -> Option<WriteHookFn> {
+    let value = slot.load(Ordering::Acquire);
+    if value == 0 {
+        return None;
+    }
+    // SAFETY: `value` was stored from a `WriteHookFn` (a valid, process-lifetime
+    // `extern "C"` function pointer) under `SeqCst` in the register call.
+    Some(unsafe { std::mem::transmute::<usize, WriteHookFn>(value) })
+}
+
+/// Fire `IHakoAssetExtension::on_pdu_data_before_write` if registered.
+///
+/// Mirrors the C++ call site in the locking `HakoPduData::write_pdu()`: a
+/// `false` return means the channel is busy and the write must be aborted.
+/// With no hook registered (conductor, clients) this allows the write,
+/// matching the C++ `asset_extension_ == nullptr` guard.
+pub fn fire_on_pdu_data_before_write(real_channel_id: i32) -> bool {
+    let value = ON_PDU_DATA_BEFORE_WRITE.load(Ordering::Acquire);
+    if value == 0 {
+        return true;
+    }
+    // SAFETY: `value` was stored from a `BeforeWriteHookFn` (a valid,
+    // process-lifetime `extern "C"` function pointer) under `SeqCst`.
+    let hook = unsafe { std::mem::transmute::<usize, BeforeWriteHookFn>(value) };
+    hook(real_channel_id)
+}
+
+/// Fire `IHakoAssetExtension::on_pdu_data_write` if registered.
+///
+/// Mirrors the C++ call site in the locking `HakoPduData::write_pdu()`, after
+/// the payload copy and version bump.
+pub fn fire_on_pdu_data_write(real_channel_id: i32) {
+    if let Some(hook) = load_write_hook(&ON_PDU_DATA_WRITE) {
+        hook(real_channel_id);
+    }
 }
 
 /// Fire `IHakoMasterExtension::on_pdu_data_create` if registered.

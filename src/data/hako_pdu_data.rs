@@ -11,6 +11,39 @@ use crate::share::hako_shared_memory::HakoSharedMemory;
 
 use std::cmp::min;
 use std::ptr;
+use std::sync::atomic::Ordering;
+
+/// Reinterpret a plain shared-memory `bool` field as an `AtomicBool`.
+///
+/// The cross-process fields of `HakoPduMetaDataType` are declared as plain
+/// `bool`/`u32` to mirror the C++ struct layout, exactly like the C++ side,
+/// which reaches for `std::atomic_ref`/`__atomic_*` at every access. All
+/// atomic access to those fields goes through these helpers so that the
+/// spin-handshake and version counters below have well-defined semantics.
+// Note: `from_ptr` is `unsafe`; every call site below lives inside an
+// `unsafe` block.
+macro_rules! shm_bool {
+    ($p:expr) => {
+        ::std::sync::atomic::AtomicBool::from_ptr($p as *const bool as *mut bool)
+    };
+}
+macro_rules! shm_u32 {
+    ($p:expr) => {
+        ::std::sync::atomic::AtomicU32::from_ptr($p as *const u32 as *mut u32)
+    };
+}
+
+/// Spin-and-yield backoff, mirroring the C++ `hako_cpu_relax_backoff()`:
+/// pause the CPU pipeline, and after 64 spins yield the thread.
+#[inline]
+fn cpu_relax_backoff(spins: &mut u32) {
+    crate::data::hako_base_data::atomic_ops::cpu_relax();
+    *spins += 1;
+    if *spins >= 64 {
+        *spins = 0;
+        std::thread::yield_now();
+    }
+}
 
 /// Path of the PDU-init lock file, mirroring the C++
 /// `get_pdu_init_lock_filepath()`: `<core_mmap_path>/pdu_init.lock`, falling
@@ -403,6 +436,24 @@ impl HakoPduData {
         asset_num != 0
     }
 
+    /// Lazily attach the `HAKO_SHARED_MEMORY_ID_1` payload region.
+    ///
+    /// Mirrors the C++ reference, where `is_pdu_created()` and the
+    /// `read/write_pdu_nolock()` accessors call `load()` when `pdu_` is still
+    /// null but the master has already created the segment
+    /// (`asset_num > 0`). Without this, an asset process that never runs a
+    /// conductor thread leaves `pdu_` null and the first PDU write dereferences
+    /// it (segfault).
+    pub fn ensure_loaded(&mut self) {
+        if self.pdu_meta_data.is_null() {
+            return;
+        }
+        let asset_num = unsafe { (*self.pdu_meta_data).asset_num };
+        if self.pdu_.is_null() && asset_num > 0 {
+            let _ = self.load();
+        }
+    }
+
     /// Whether `channel_id` is in synchronous (per-asset) mode.
     ///
     /// Rust port of the C++ `is_pdu_sync_mode()`.
@@ -437,10 +488,210 @@ impl HakoPduData {
             return false;
         }
         unsafe {
-            let read_ver = *ptr::addr_of!((*self.pdu_meta_data).atomic_pdu_read_version[asset_id as usize][channel_id as usize]);
-            let write_ver = *ptr::addr_of!((*self.pdu_meta_data).atomic_pdu_write_version[channel_id as usize]);
+            let read_ver = shm_u32!(ptr::addr_of!(
+                (*self.pdu_meta_data).atomic_pdu_read_version[asset_id as usize][channel_id as usize]
+            )).load(Ordering::Acquire);
+            let write_ver = shm_u32!(ptr::addr_of!(
+                (*self.pdu_meta_data).atomic_pdu_write_version[channel_id as usize]
+            )).load(Ordering::Acquire);
             read_ver != write_ver
         }
+    }
+
+    /// Whether any reader (asset or external) is reading `channel_id`.
+    ///
+    /// Rust port of the C++ `is_pdu_rbusy()`.
+    fn is_pdu_rbusy(&self, channel_id: HakoPduChannelIdType) -> bool {
+        unsafe {
+            if shm_bool!(ptr::addr_of!(
+                (*self.pdu_meta_data).atomic_is_rbusy_for_external[channel_id as usize]
+            )).load(Ordering::Acquire) {
+                return true;
+            }
+            for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+                if shm_bool!(ptr::addr_of!(
+                    (*self.pdu_meta_data).atomic_is_rbusy[i][channel_id as usize]
+                )).load(Ordering::Acquire) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    /// Whether a writer is writing `channel_id`.
+    ///
+    /// Rust port of the C++ `is_pdu_wbusy()`.
+    fn is_pdu_wbusy(&self, channel_id: HakoPduChannelIdType) -> bool {
+        unsafe {
+            shm_bool!(ptr::addr_of!(
+                (*self.pdu_meta_data).atomic_is_wbusy[channel_id as usize]
+            )).load(Ordering::Acquire)
+        }
+    }
+
+    #[inline]
+    fn set_pdu_wbusy_status(&self, channel_id: HakoPduChannelIdType, busy: bool) {
+        unsafe {
+            shm_bool!(ptr::addr_of!(
+                (*self.pdu_meta_data).atomic_is_wbusy[channel_id as usize]
+            )).store(busy, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn set_pdu_rbusy_status(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType, busy: bool) {
+        unsafe {
+            shm_bool!(ptr::addr_of!(
+                (*self.pdu_meta_data).atomic_is_rbusy[asset_id as usize][channel_id as usize]
+            )).store(busy, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn set_pdu_rbusy_status_for_external(&self, channel_id: HakoPduChannelIdType, busy: bool) {
+        unsafe {
+            shm_bool!(ptr::addr_of!(
+                (*self.pdu_meta_data).atomic_is_rbusy_for_external[channel_id as usize]
+            )).store(busy, Ordering::Release);
+        }
+    }
+
+    /// Write `len` bytes into `channel_id` with the wbusy/rbusy handshake,
+    /// dirty flag, and write-version bump that recv-event detection depends on.
+    ///
+    /// Rust port of the C++ locking `write_pdu()`.
+    // Public ABI method mirroring C++; marking `unsafe fn` would break the
+    // in-crate call sites that pass validated pointers.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn write_pdu(&self, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool {
+        if self.pdu_meta_data.is_null() || pdu_data.is_null() {
+            return false;
+        }
+        unsafe {
+            if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+                return false;
+            }
+            if len > (*self.pdu_meta_data).channel[channel_id as usize].size as usize {
+                return false;
+            }
+            if self.pdu_.is_null() {
+                // FIX_PDU_CREATE_TIMING: the C++ reference refuses to lazily
+                // load on the locking path; callers must ensure_loaded() first.
+                return false;
+            }
+            self.set_pdu_wbusy_status(channel_id, true);
+            let mut spins: u32 = 0;
+            while self.is_pdu_rbusy(channel_id) {
+                cpu_relax_backoff(&mut spins);
+            }
+            // IHakoAssetExtension::on_pdu_data_before_write: the C++ pro recv-event
+            // hook returns false when the channel's recv_flag is still pending
+            // (the reader has not consumed the previous write), applying
+            // backpressure. With no hook registered this allows the write.
+            if !crate::data::hako_pdu_hooks::fire_on_pdu_data_before_write(channel_id) {
+                self.set_pdu_wbusy_status(channel_id, false);
+                return false;
+            }
+            let off = (*self.pdu_meta_data).channel[channel_id as usize].offset as usize;
+            ptr::copy_nonoverlapping(pdu_data, self.pdu_.add(off), len);
+            shm_bool!(ptr::addr_of!(
+                (*self.pdu_meta_data).atomic_is_dirty[channel_id as usize]
+            )).store(true, Ordering::Release);
+            shm_u32!(ptr::addr_of!(
+                (*self.pdu_meta_data).atomic_pdu_write_version[channel_id as usize]
+            )).fetch_add(1, Ordering::Release);
+            // IHakoAssetExtension::on_pdu_data_write: sets the recv-event
+            // recv_flag that hako_asset_check_data_recv_event() observes.
+            crate::data::hako_pdu_hooks::fire_on_pdu_data_write(channel_id);
+            self.set_pdu_wbusy_status(channel_id, false);
+        }
+        true
+    }
+
+    /// Read `len` bytes from `channel_id` with the rbusy/wbusy handshake and
+    /// read-version bookkeeping, so that `is_pdu_dirty()` clears afterwards.
+    ///
+    /// Rust port of the C++ locking `read_pdu()`.
+    // Public ABI method mirroring C++; marking `unsafe fn` would break the
+    // in-crate call sites that pass validated pointers.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn read_pdu(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool {
+        if self.pdu_meta_data.is_null() || pdu_data.is_null() {
+            return false;
+        }
+        unsafe {
+            if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+                return false;
+            }
+            if len > (*self.pdu_meta_data).channel[channel_id as usize].size as usize {
+                return false;
+            }
+            if self.pdu_.is_null() {
+                // FIX_PDU_CREATE_TIMING: see write_pdu().
+                return false;
+            }
+            // READER waits until the WRITER is done (wbusy=false) in order to
+            // avoid the two sides waiting for each other (mirrors C++).
+            let mut spins: u32 = 0;
+            loop {
+                self.set_pdu_rbusy_status(asset_id, channel_id, true);
+                if self.is_pdu_wbusy(channel_id) {
+                    self.set_pdu_rbusy_status(asset_id, channel_id, false);
+                    cpu_relax_backoff(&mut spins);
+                    continue;
+                }
+                break;
+            }
+            let off = (*self.pdu_meta_data).channel[channel_id as usize].offset as usize;
+            ptr::copy_nonoverlapping(self.pdu_.add(off), pdu_data, len);
+            let write_ver = shm_u32!(ptr::addr_of!(
+                (*self.pdu_meta_data).atomic_pdu_write_version[channel_id as usize]
+            )).load(Ordering::Acquire);
+            shm_u32!(ptr::addr_of!(
+                (*self.pdu_meta_data).atomic_pdu_read_version[asset_id as usize][channel_id as usize]
+            )).store(write_ver, Ordering::Release);
+            self.set_pdu_rbusy_status(asset_id, channel_id, false);
+        }
+        true
+    }
+
+    /// Read `len` bytes from `channel_id` on behalf of an external (non-asset)
+    /// reader, using the external rbusy slot.
+    ///
+    /// Rust port of the C++ `read_pdu_for_external()`.
+    // Public ABI method mirroring C++; marking `unsafe fn` would break the
+    // in-crate call sites that pass validated pointers.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn read_pdu_for_external(&self, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool {
+        if self.pdu_meta_data.is_null() || pdu_data.is_null() {
+            return false;
+        }
+        unsafe {
+            if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+                return false;
+            }
+            if len > (*self.pdu_meta_data).channel[channel_id as usize].size as usize {
+                return false;
+            }
+            if self.pdu_.is_null() {
+                return false;
+            }
+            let mut spins: u32 = 0;
+            loop {
+                self.set_pdu_rbusy_status_for_external(channel_id, true);
+                if self.is_pdu_wbusy(channel_id) {
+                    self.set_pdu_rbusy_status_for_external(channel_id, false);
+                    cpu_relax_backoff(&mut spins);
+                    continue;
+                }
+                break;
+            }
+            let off = (*self.pdu_meta_data).channel[channel_id as usize].offset as usize;
+            ptr::copy_nonoverlapping(self.pdu_.add(off), pdu_data, len);
+            self.set_pdu_rbusy_status_for_external(channel_id, false);
+        }
+        true
     }
 
     /// Record that `asset_id` has read `channel_id`.
@@ -507,6 +758,10 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
+        if self.pdu_.is_null() {
+            // Payload region not attached yet (see ensure_loaded).
+            return false;
+        }
         unsafe {
             if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
                 return false;
@@ -533,6 +788,10 @@ impl HakoPduData {
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn write_pdu_nolock(&self, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
+            return false;
+        }
+        if self.pdu_.is_null() {
+            // Payload region not attached yet (see ensure_loaded).
             return false;
         }
         unsafe {

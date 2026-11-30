@@ -182,10 +182,14 @@ impl SimeventController for HakoSimulationEventController {
     }
 
     fn write_pdu(&self, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool {
+        // Mirror the C++ reference: the nolock accessors lazily attach the
+        // payload region (load(false)) when pdu_ is still null.
+        self.master().get_pdu_data_mut().ensure_loaded();
         self.master().get_pdu_data().write_pdu_nolock(channel_id, pdu_data, len)
     }
 
     fn read_pdu(&self, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool {
+        self.master().get_pdu_data_mut().ensure_loaded();
         self.master().get_pdu_data().read_pdu_nolock(channel_id, pdu_data, len)
     }
 

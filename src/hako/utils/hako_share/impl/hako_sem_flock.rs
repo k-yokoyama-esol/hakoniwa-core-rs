@@ -510,6 +510,11 @@ fn wait_for_existing_flock_initialization(handle: &HakoFlockObject) {
                 return;
             }
         }
+        // Release LOCK_STATE before sleeping: the handle mutex is process-wide,
+        // and the C++ reference's thread_local handle never blocks other
+        // threads. Holding it across the sleep deadlocks a conductor thread
+        // in the same process that needs flock_guard() to unlock.
+        drop(guard);
         sleep_20ms();
     }
     // A legacy or interrupted flock.bin must remain untouched. Its first
@@ -570,6 +575,8 @@ fn semaphore_down(index: usize) {
             return;
         }
         flock.release();
+        // See master_lock: never sleep while holding the process-wide handle mutex.
+        drop(guard);
         sleep_20ms();
     }
 }
@@ -694,6 +701,12 @@ pub fn master_lock(sem_id: i32) {
                 && inspection.unknown_cause == MasterLockUnknownCause::Identity
                 && crate::hako::utils::hako_share::r#impl::hako_flock_wait::hako_flock_wait_is_enabled()
             {
+                // Never sleep while holding the process-wide handle mutex:
+                // another thread in this process (e.g. an in-process conductor
+                // releasing the master lock) would block in flock_guard() and
+                // deadlock. The C++ handle is thread_local and never blocks
+                // other threads.
+                drop(guard);
                 sleep_20ms();
                 continue;
             }
@@ -773,6 +786,10 @@ pub fn master_lock(sem_id: i32) {
             return;
         }
         flock.release();
+        // Never sleep while holding the process-wide handle mutex (see above):
+        // the conductor thread in this same process must be able to enter
+        // flock_guard() to release the master lock we are waiting on.
+        drop(guard);
         sleep_20ms();
     }
 }

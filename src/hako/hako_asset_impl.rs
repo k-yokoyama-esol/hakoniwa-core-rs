@@ -44,6 +44,18 @@ impl HakoAssetControllerImpl {
         unsafe { &mut *self.master_data }
     }
 
+    /// Lazily attach the PDU payload region before a PDU access.
+    ///
+    /// Mirrors the C++ reference, where `HakoPduData::is_pdu_created()` and the
+    /// `read/write_pdu*()` accessors call `load()` when `pdu_` is still null but
+    /// the master has already created the segment (`asset_num > 0`). An asset
+    /// process runs no conductor thread, so nothing else attaches `pdu_`; without
+    /// this the first PDU write dereferences a null pointer (segfault).
+    #[inline]
+    fn ensure_pdu_loaded(&self) {
+        self.master().get_pdu_data_mut().ensure_loaded();
+    }
+
     /// Shared feedback logic for start/stop/reset.
     ///
     /// Not part of the `AssetController` trait; it is a private helper.
@@ -224,12 +236,13 @@ impl AssetController for HakoAssetControllerImpl {
         pdu_data: *const u8,
         len: usize,
     ) -> bool {
+        self.ensure_pdu_loaded();
         let Some(_asset) = self.master().get_asset_nolock(asset_name) else {
             return false;
         };
         let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
         if real_id >= 0 {
-            self.master().get_pdu_data().write_pdu_nolock(real_id, pdu_data, len)
+            self.master().get_pdu_data().write_pdu(real_id, pdu_data, len)
         } else {
             hako_log("ERROR", file!(), line!(), "Asset",
                 &format!("write_pdu: can not find pdu channel: robo_name={robo_name} channel_id={channel_id}"));
@@ -244,9 +257,10 @@ impl AssetController for HakoAssetControllerImpl {
         pdu_data: *const u8,
         len: usize,
     ) -> bool {
+        self.ensure_pdu_loaded();
         let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
         if real_id >= 0 {
-            self.master().get_pdu_data().write_pdu_nolock(real_id, pdu_data, len)
+            self.master().get_pdu_data().write_pdu(real_id, pdu_data, len)
         } else {
             hako_log("ERROR", file!(), line!(), "Asset",
                 &format!("write_pdu_for_external: can not find pdu channel: robo_name={robo_name} channel_id={channel_id}"));
@@ -262,12 +276,13 @@ impl AssetController for HakoAssetControllerImpl {
         pdu_data: *mut u8,
         len: usize,
     ) -> bool {
-        let Some(_asset) = self.master().get_asset_nolock(asset_name) else {
+        self.ensure_pdu_loaded();
+        let Some(asset) = self.master().get_asset_nolock(asset_name) else {
             return false;
         };
         let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
         if real_id >= 0 {
-            self.master().get_pdu_data().read_pdu_nolock(real_id, pdu_data, len)
+            self.master().get_pdu_data().read_pdu(asset.id, real_id, pdu_data, len)
         } else {
             hako_log("ERROR", file!(), line!(), "Asset",
                 &format!("read_pdu: can not find pdu channel: robo_name={robo_name} channel_id={channel_id}"));
@@ -282,9 +297,10 @@ impl AssetController for HakoAssetControllerImpl {
         pdu_data: *mut u8,
         len: usize,
     ) -> bool {
+        self.ensure_pdu_loaded();
         let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
         if real_id >= 0 {
-            self.master().get_pdu_data().read_pdu_nolock(real_id, pdu_data, len)
+            self.master().get_pdu_data().read_pdu_for_external(real_id, pdu_data, len)
         } else {
             hako_log("ERROR", file!(), line!(), "Asset",
                 &format!("read_pdu_for_external: can not find pdu channel: robo_name={robo_name} channel_id={channel_id}"));
@@ -318,6 +334,7 @@ impl AssetController for HakoAssetControllerImpl {
     }
 
     fn is_pdu_created(&self) -> bool {
+        self.ensure_pdu_loaded();
         self.master().get_pdu_data().is_pdu_created()
     }
 
@@ -328,6 +345,7 @@ impl AssetController for HakoAssetControllerImpl {
         pdu_data: *const u8,
         len: usize,
     ) -> bool {
+        self.ensure_pdu_loaded();
         let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
         if real_id >= 0 {
             self.master().get_pdu_data().write_pdu_nolock(real_id, pdu_data, len)
@@ -343,6 +361,7 @@ impl AssetController for HakoAssetControllerImpl {
         pdu_data: *mut u8,
         len: usize,
     ) -> bool {
+        self.ensure_pdu_loaded();
         let real_id = self.master().get_pdu_data().get_pdu_channel(robo_name, channel_id);
         if real_id >= 0 {
             self.master().get_pdu_data().read_pdu_nolock(real_id, pdu_data, len)
