@@ -1,6 +1,6 @@
-# hakoniwa-core-cpp (English)
+# hakoniwa-core-rs (English)
 
-Hakoniwa-core-cpp is the **core library of the simulation hub**. It uses a shared memory stack to achieve fast PDU communication and time synchronization between assets.
+Hakoniwa-core-rs is the Rust implementation of the **core library of the simulation hub**. It uses a shared memory stack to achieve fast PDU communication and time synchronization between assets. It is shipped as a `cdylib` (`libhakoniwa_core.so`) called from the C++ side (hakoniwa-core-pro) through the cxx FFI bridge.
 
 ## Documentation
 - [API Specification](API_SPEC_EN.md)
@@ -54,5 +54,6 @@ sequenceDiagram
 ```
 
 ## Required
-- If Using Google Test
-  - sudo apt-get install libgtest-dev
+- Rust toolchain (`cargo` / `rustc`)
+  - Build: `cargo build --release`
+  - Test: `cargo test --workspace`
