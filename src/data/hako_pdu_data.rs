@@ -700,6 +700,54 @@ impl HakoPduData {
         true
     }
 
+    /// Take the reader-busy flag on `channel_id` without copying data.
+    ///
+    /// Rust port of the C++ `read_pdu_spin_lock()` (HAKO_CORE_EXTENSION):
+    /// `asset_id >= 0` claims the per-asset rbusy slot, a negative id claims
+    /// the external slot. Spins (with the same backoff as `read_pdu`) until
+    /// no writer holds the channel, so the caller can read the payload
+    /// race-free, then must call [`Self::read_pdu_spin_unlock`].
+    pub fn read_pdu_spin_lock(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType) -> bool {
+        if self.pdu_meta_data.is_null() || channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+            return false;
+        }
+        let external = asset_id < 0;
+        let mut spins: u32 = 0;
+        loop {
+            if external {
+                self.set_pdu_rbusy_status_for_external(channel_id, true);
+            } else {
+                self.set_pdu_rbusy_status(asset_id, channel_id, true);
+            }
+            if self.is_pdu_wbusy(channel_id) {
+                if external {
+                    self.set_pdu_rbusy_status_for_external(channel_id, false);
+                } else {
+                    self.set_pdu_rbusy_status(asset_id, channel_id, false);
+                }
+                cpu_relax_backoff(&mut spins);
+                continue;
+            }
+            break;
+        }
+        true
+    }
+
+    /// Release the reader-busy flag taken by [`Self::read_pdu_spin_lock`].
+    ///
+    /// Rust port of the C++ `read_pdu_spin_unlock()`.
+    pub fn read_pdu_spin_unlock(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType) -> bool {
+        if self.pdu_meta_data.is_null() || channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+            return false;
+        }
+        if asset_id < 0 {
+            self.set_pdu_rbusy_status_for_external(channel_id, false);
+        } else {
+            self.set_pdu_rbusy_status(asset_id, channel_id, false);
+        }
+        true
+    }
+
     /// Record that `asset_id` has read `channel_id`.
     ///
     /// Rust port of the C++ `notify_read_pdu_done()`.

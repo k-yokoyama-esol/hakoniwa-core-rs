@@ -344,6 +344,220 @@ pub extern "C" fn hako_rust_trigger_pdu_data_load() {
     data.get_pdu_data_mut().ensure_loaded();
 }
 
+/// Resolve a logical channel id to its real index on the FFI master data's
+/// PDU view. Mirrors C++ `master_data_->get_pdu_data()->get_pdu_channel()`.
+/// Returns -1 when the master is not attached or the channel is unknown.
+///
+/// # Safety
+/// `robo_name` must be a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hako_rust_pdu_get_channel(
+    robo_name: *const c_char,
+    channel_id: i32,
+) -> i32 {
+    // SAFETY: FFI contract — `robo_name` is a valid C string.
+    let robo_name = unsafe { cstr_or(robo_name, "") };
+    let slot = lock_slot(&MASTER);
+    let Some(entry) = slot.as_ref() else {
+        return -1;
+    };
+    // SAFETY: exclusive access under the slot mutex (see `destroy`).
+    let data = unsafe { &mut *entry.data };
+    if !data.is_attached() {
+        return -1;
+    }
+    data.get_pdu_data_mut().get_pdu_channel(robo_name, channel_id)
+}
+
+/// Register (or look up) a logical channel bound to `robo_name`. Mirrors C++
+/// `master_data_->get_pdu_data()->create_lchannel()`.
+///
+/// # Safety
+/// `robo_name` must be a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hako_rust_pdu_create_lchannel(
+    robo_name: *const c_char,
+    channel_id: i32,
+    size: usize,
+) -> bool {
+    // SAFETY: FFI contract — `robo_name` is a valid C string.
+    let robo_name = unsafe { cstr_or(robo_name, "") };
+    let slot = lock_slot(&MASTER);
+    let Some(entry) = slot.as_ref() else {
+        return false;
+    };
+    // SAFETY: exclusive access under the slot mutex (see `destroy`).
+    let data = unsafe { &mut *entry.data };
+    if !data.is_attached() {
+        return false;
+    }
+    data.get_pdu_data_mut()
+        .create_local_channel(robo_name, channel_id, size)
+}
+
+/// Whether a PDU channel table exists for the current asset count. Mirrors
+/// C++ `master_data_->get_pdu_data()->is_pdu_created()`.
+#[no_mangle]
+pub extern "C" fn hako_rust_pdu_is_created() -> bool {
+    let slot = lock_slot(&MASTER);
+    let Some(entry) = slot.as_ref() else {
+        return false;
+    };
+    // SAFETY: exclusive access under the slot mutex (see `destroy`).
+    let data = unsafe { &mut *entry.data };
+    if !data.is_attached() {
+        return false;
+    }
+    data.get_pdu_data_mut().is_pdu_created()
+}
+
+/// Write `len` bytes into `channel_id` (external writer path). Mirrors C++
+/// `master_data_->get_pdu_data()->write_pdu()`.
+///
+/// # Safety
+/// `pdu_data` must point at `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hako_rust_pdu_write(
+    channel_id: i32,
+    pdu_data: *const u8,
+    len: usize,
+) -> bool {
+    let slot = lock_slot(&MASTER);
+    let Some(entry) = slot.as_ref() else {
+        return false;
+    };
+    // SAFETY: exclusive access under the slot mutex (see `destroy`).
+    let data = unsafe { &mut *entry.data };
+    if !data.is_attached() {
+        return false;
+    }
+    data.get_pdu_data_mut().write_pdu(channel_id, pdu_data, len)
+}
+
+/// Read `len` bytes from `channel_id` for asset `asset_id`. Mirrors C++
+/// `master_data_->get_pdu_data()->read_pdu()`.
+///
+/// # Safety
+/// `pdu_data` must point at `len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hako_rust_pdu_read(
+    asset_id: i32,
+    channel_id: i32,
+    pdu_data: *mut u8,
+    len: usize,
+) -> bool {
+    let slot = lock_slot(&MASTER);
+    let Some(entry) = slot.as_ref() else {
+        return false;
+    };
+    // SAFETY: exclusive access under the slot mutex (see `destroy`).
+    let data = unsafe { &mut *entry.data };
+    if !data.is_attached() {
+        return false;
+    }
+    data.get_pdu_data_mut().read_pdu(asset_id, channel_id, pdu_data, len)
+}
+
+/// Read `len` bytes from `channel_id` for an external (non-asset) reader.
+/// Mirrors C++ `master_data_->get_pdu_data()->read_pdu_for_external()`.
+///
+/// # Safety
+/// `pdu_data` must point at `len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hako_rust_pdu_read_for_external(
+    channel_id: i32,
+    pdu_data: *mut u8,
+    len: usize,
+) -> bool {
+    let slot = lock_slot(&MASTER);
+    let Some(entry) = slot.as_ref() else {
+        return false;
+    };
+    // SAFETY: exclusive access under the slot mutex (see `destroy`).
+    let data = unsafe { &mut *entry.data };
+    if !data.is_attached() {
+        return false;
+    }
+    data.get_pdu_data_mut()
+        .read_pdu_for_external(channel_id, pdu_data, len)
+}
+
+/// Take the reader-busy flag on `channel_id` without copying. Mirrors C++
+/// `master_data_->get_pdu_data()->read_pdu_spin_lock()` (`asset_id < 0`
+/// claims the external slot).
+#[no_mangle]
+pub extern "C" fn hako_rust_pdu_read_spin_lock(asset_id: i32, channel_id: i32) -> bool {
+    let slot = lock_slot(&MASTER);
+    let Some(entry) = slot.as_ref() else {
+        return false;
+    };
+    // SAFETY: exclusive access under the slot mutex (see `destroy`).
+    let data = unsafe { &mut *entry.data };
+    if !data.is_attached() {
+        return false;
+    }
+    data.get_pdu_data_mut().read_pdu_spin_lock(asset_id, channel_id)
+}
+
+/// Release the reader-busy flag taken by [`hako_rust_pdu_read_spin_lock`].
+/// Mirrors C++ `master_data_->get_pdu_data()->read_pdu_spin_unlock()`.
+#[no_mangle]
+pub extern "C" fn hako_rust_pdu_read_spin_unlock(asset_id: i32, channel_id: i32) -> bool {
+    let slot = lock_slot(&MASTER);
+    let Some(entry) = slot.as_ref() else {
+        return false;
+    };
+    // SAFETY: exclusive access under the slot mutex (see `destroy`).
+    let data = unsafe { &mut *entry.data };
+    if !data.is_attached() {
+        return false;
+    }
+    data.get_pdu_data_mut().read_pdu_spin_unlock(asset_id, channel_id)
+}
+
+/// Look up an asset's id by name without taking the master lock. Mirrors C++
+/// `master_data_->get_asset_nolock(name)->id`. Returns -1 when the master is
+/// not attached or no asset has that name.
+///
+/// # Safety
+/// `name` must be a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hako_rust_master_get_asset_id_nolock(name: *const c_char) -> i32 {
+    // SAFETY: FFI contract — `name` is a valid C string.
+    let name = unsafe { cstr_or(name, "") };
+    let slot = lock_slot(&MASTER);
+    let Some(entry) = slot.as_ref() else {
+        return -1;
+    };
+    // SAFETY: read-only access under the slot mutex (see `destroy`).
+    let data = unsafe { &*entry.data };
+    if !data.is_attached() {
+        return -1;
+    }
+    match data.get_asset_nolock(name) {
+        Some(asset) => asset.id,
+        None => -1,
+    }
+}
+
+/// Read the simulation state without taking the master lock. Mirrors C++
+/// `master_data_->ref_state_nolock()` (compared against `HakoSim_Running`).
+/// Returns the state discriminant, or -1 when the master is not attached.
+#[no_mangle]
+pub extern "C" fn hako_rust_master_ref_state_nolock() -> i32 {
+    let slot = lock_slot(&MASTER);
+    let Some(entry) = slot.as_ref() else {
+        return -1;
+    };
+    // SAFETY: exclusive access under the slot mutex (see `destroy`).
+    let data = unsafe { &mut *entry.data };
+    if !data.is_attached() {
+        return -1;
+    }
+    // The state enum is `#[repr(C)]` over an int discriminant.
+    *data.ref_state_nolock() as i32
+}
+
 /// Create a shared-memory region of `size` payload bytes for `id`. Mirrors
 /// C++ `hako_shared_memory_create(shm_type)->create_memory(id, size)`.
 ///
@@ -592,5 +806,54 @@ mod tests {
         let _serial = master_test_lock();
         // No master slot installed (other tests destroy it); must not crash.
         hako_rust_trigger_pdu_data_load();
+    }
+
+    #[test]
+    fn pdu_channel_and_state_ffi_roundtrip() {
+        let _serial = master_test_lock();
+        let _cfg = TestConfig::new();
+
+        // SAFETY: NULL shm_type is allowed (defaults to "mmap").
+        assert!(unsafe { hako_rust_master_init(std::ptr::null()) });
+
+        let robo = CString::new("ffi-robot").unwrap();
+        // Fresh master: no channels, no assets, state Stopped (zeroed).
+        assert!(!hako_rust_pdu_is_created());
+        // SAFETY: valid C string.
+        assert_eq!(unsafe { hako_rust_pdu_get_channel(robo.as_ptr(), 7) }, -1);
+        // SAFETY: valid C string.
+        assert_eq!(unsafe { hako_rust_master_get_asset_id_nolock(robo.as_ptr()) }, -1);
+        assert_eq!(hako_rust_master_ref_state_nolock(), 0);
+
+        // Register a logical channel and resolve it back.
+        // SAFETY: valid C string.
+        assert!(unsafe { hako_rust_pdu_create_lchannel(robo.as_ptr(), 7, 64) });
+        // Idempotent: second call finds the existing mapping.
+        // SAFETY: as above.
+        assert!(unsafe { hako_rust_pdu_create_lchannel(robo.as_ptr(), 7, 64) });
+        // SAFETY: valid C string.
+        let real = unsafe { hako_rust_pdu_get_channel(robo.as_ptr(), 7) };
+        assert_eq!(real, 0);
+        // Unknown logical id for the same robot stays unresolved.
+        // SAFETY: valid C string.
+        assert_eq!(unsafe { hako_rust_pdu_get_channel(robo.as_ptr(), 8) }, -1);
+
+        // The payload region is not created (asset_num == 0), so the locking
+        // write path must refuse rather than dereference a null pdu_.
+        let payload = [0u8; 8];
+        // SAFETY: payload points at 8 readable bytes.
+        assert!(!unsafe { hako_rust_pdu_write(real, payload.as_ptr(), payload.len()) });
+
+        // Reader busy flags live in the meta table and work without pdu_.
+        assert!(hako_rust_pdu_read_spin_lock(0, real));
+        assert!(hako_rust_pdu_read_spin_unlock(0, real));
+
+        hako_rust_master_destroy();
+        // All PDU entry points degrade cleanly after destroy.
+        assert!(!hako_rust_pdu_is_created());
+        // SAFETY: valid C string.
+        assert_eq!(unsafe { hako_rust_pdu_get_channel(robo.as_ptr(), 7) }, -1);
+        assert_eq!(hako_rust_master_ref_state_nolock(), -1);
+        assert!(!hako_rust_pdu_read_spin_lock(0, 0));
     }
 }
