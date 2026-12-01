@@ -185,6 +185,13 @@ impl HakoMasterData {
         &self.shm_type
     }
 
+    /// Whether the master-data segment is currently attached (init/load
+    /// succeeded and destroy has not run since). The FFI layer consults this
+    /// before dereferencing the mapped struct.
+    pub fn is_attached(&self) -> bool {
+        !self.master_datap.is_null()
+    }
+
     /// Create (and zero) the master-data segment, initializing the master pid.
     ///
     /// Mirrors the C++ `init("shm")`: it allocates a segment of

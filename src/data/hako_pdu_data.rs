@@ -371,6 +371,12 @@ impl HakoPduData {
             Ok(p) => p,
             Err(_) => return false,
         };
+        // The C++ reference fires `master_ext_->on_pdu_data_load()` here,
+        // after the payload region attached and before `pdu_` is published
+        // (hako_pdu_data.hpp `load()`); HakoProData implements it to populate
+        // the service table. Fire the registered C++ trampoline at the same
+        // point; a no-op when no hook is registered.
+        crate::data::hako_pdu_hooks::fire_on_pdu_data_load();
         self.pdu_ = datap;
         self.rebuild_channel_index();
         true

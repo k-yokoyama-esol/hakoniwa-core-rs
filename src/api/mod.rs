@@ -8,6 +8,9 @@
 //! so the Rust controller implementations keep the same public contract.
 
 pub mod hako_asset;
+/// Flat `extern "C"` surface (master data / shm regions / PDU load trigger)
+/// consumed by the C++ pro layer without the cxx bridge.
+pub mod hako_core_ffi;
 pub mod hako_extension;
 pub mod hako_master;
 pub mod hako_simevent;

@@ -36,6 +36,7 @@ static ON_PDU_DATA_CREATE: AtomicUsize = AtomicUsize::new(0);
 static ON_PDU_DATA_RESET: AtomicUsize = AtomicUsize::new(0);
 static ON_PDU_DATA_BEFORE_WRITE: AtomicUsize = AtomicUsize::new(0);
 static ON_PDU_DATA_WRITE: AtomicUsize = AtomicUsize::new(0);
+static ON_PDU_DATA_LOAD: AtomicUsize = AtomicUsize::new(0);
 
 fn load_hook(slot: &AtomicUsize) -> Option<HookFn> {
     let value = slot.load(Ordering::Acquire);
@@ -77,6 +78,21 @@ pub extern "C" fn hako_rust_register_pdu_write_hooks(
     let write_val = on_write.map_or(0, |f| f as usize);
     ON_PDU_DATA_BEFORE_WRITE.store(before_val, Ordering::SeqCst);
     ON_PDU_DATA_WRITE.store(write_val, Ordering::SeqCst);
+}
+
+/// Register the C++ master-extension PDU *load* trampoline.
+///
+/// The C++ reference core fires `IHakoMasterExtension::on_pdu_data_load()`
+/// from `HakoPduData::load()` once the PDU payload region has been attached;
+/// `HakoProData` implements it to populate the service table in every process
+/// that shares the PDU data. The C++ pro layer registers its static
+/// trampoline here (via the FFI surface in `api::hako_core_ffi`) and
+/// [`fire_on_pdu_data_load`] is called from the Rust `HakoPduData::load()` at
+/// the same point. Passing `None` clears the hook.
+#[no_mangle]
+pub extern "C" fn hako_rust_register_pdu_load_hook(on_load: Option<HookFn>) {
+    let load_val = on_load.map_or(0, |f| f as usize);
+    ON_PDU_DATA_LOAD.store(load_val, Ordering::SeqCst);
 }
 
 fn load_write_hook(slot: &AtomicUsize) -> Option<WriteHookFn> {
@@ -132,6 +148,18 @@ pub fn fire_on_pdu_data_create() {
 /// *before* the PDU payload region is zeroed.
 pub fn fire_on_pdu_data_reset() {
     if let Some(hook) = load_hook(&ON_PDU_DATA_RESET) {
+        hook();
+    }
+}
+
+/// Fire `IHakoMasterExtension::on_pdu_data_load` if registered.
+///
+/// Mirrors the C++ call site in `HakoPduData::load()`, fired after the payload
+/// region has been attached. With no hook registered (assets that never
+/// register, clients) this is a no-op, matching the C++
+/// `master_ext_ == nullptr` guard.
+pub fn fire_on_pdu_data_load() {
+    if let Some(hook) = load_hook(&ON_PDU_DATA_LOAD) {
         hook();
     }
 }

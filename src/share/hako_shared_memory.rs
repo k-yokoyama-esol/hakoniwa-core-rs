@@ -157,6 +157,22 @@ impl HakoSharedMemory {
             .write(true)
             .open(&path)?;
 
+        // A destroyed (truncated) or half-written backing file maps fine but
+        // faults on first touch (SIGBUS). Reject a file that cannot even hold
+        // the meta header before mapping, so a stale segment fails cleanly
+        // instead of crashing the header validation below. (Payload-size
+        // mismatches are caught by the `data_size` header check.)
+        let file_len = file.metadata()?.len();
+        if file_len < SHARED_MEMORY_META_HEADER_SIZE as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "hako_shared_memory: file too small key={id} size={file_len} required={}",
+                    SHARED_MEMORY_META_HEADER_SIZE
+                ),
+            ));
+        }
+
         let mmap = unsafe { MmapMut::map_mut(&file)? };
         self.mmap = Some(mmap);
 
