@@ -18,6 +18,9 @@ pub mod hako;
 pub mod share;
 
 #[cfg(test)]
+pub mod test_support;
+
+#[cfg(test)]
 mod lib_test;
 
 // Re-export public API

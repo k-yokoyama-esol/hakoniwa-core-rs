@@ -437,6 +437,7 @@ mod tests {
 
     #[test]
     fn create_then_destroy_roundtrip() {
+        let _serial = crate::test_support::config_serial_lock();
         let mut shm = SharedMemoryMmap::new();
         assert!(shm.create_memory(KEY_ROUNDTRIP, TEST_SIZE).is_ok());
         assert_eq!(shm.get_semid(KEY_ROUNDTRIP), KEY_ROUNDTRIP);
@@ -452,6 +453,7 @@ mod tests {
 
     #[test]
     fn create_zero_size_allocates_only_header() {
+        let _serial = crate::test_support::config_serial_lock();
         let mut shm = SharedMemoryMmap::new();
         assert!(shm.create_memory(KEY_ZERO_SIZE, 0).is_ok());
         let info = &shm.shared_memory_map[&KEY_ZERO_SIZE];
@@ -461,6 +463,7 @@ mod tests {
 
     #[test]
     fn load_after_create_matches_data_size() {
+        let _serial = crate::test_support::config_serial_lock();
         let mut shm = SharedMemoryMmap::new();
         assert!(shm.create_memory(KEY_LOAD_AFTER_CREATE, TEST_SIZE).is_ok());
         let payload = shm.load_memory(KEY_LOAD_AFTER_CREATE, TEST_SIZE).expect("payload");
@@ -473,6 +476,7 @@ mod tests {
 
     #[test]
     fn load_with_wrong_size_fails() {
+        let _serial = crate::test_support::config_serial_lock();
         log_dbg("DEBUG test start");
         let mut shm = SharedMemoryMmap::new();
         let path = shm.core_filepath(KEY_WRONG_SIZE);
@@ -520,6 +524,7 @@ mod tests {
 
     #[test]
     fn load_zero_size_is_noop() {
+        let _serial = crate::test_support::config_serial_lock();
         let mut shm = SharedMemoryMmap::new();
         assert!(shm.create_memory(KEY_ZERO_SIZE_NOOP, TEST_SIZE).is_ok());
         assert!(shm.load_memory(KEY_ZERO_SIZE_NOOP, 0).is_err());
@@ -529,6 +534,7 @@ mod tests {
 
     #[test]
     fn lock_unknown_key_returns_none() {
+        let _serial = crate::test_support::config_serial_lock();
         let mut shm = SharedMemoryMmap::new();
         assert!(shm.lock_memory(KEY_LOCK_UNKNOWN).is_err());
         shm.unlock_memory(KEY_LOCK_UNKNOWN);

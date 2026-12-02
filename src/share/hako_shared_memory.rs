@@ -288,6 +288,7 @@ mod tests {
     /// confirm the data pointer points past the 32-byte meta header.
     #[test]
     fn create_then_load_roundtrip() {
+        let _serial = crate::test_support::config_serial_lock();
         let id = unique_id();
         let size = 2048usize;
 
@@ -315,6 +316,7 @@ mod tests {
 
     #[test]
     fn data_size_mismatch_is_rejected() {
+        let _serial = crate::test_support::config_serial_lock();
         let id = unique_id() + 1;
         let mut shmem = HakoSharedMemory::new();
         shmem.create_memory(id, 1024).expect("create_memory");

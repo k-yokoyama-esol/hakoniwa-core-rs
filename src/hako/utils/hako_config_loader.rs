@@ -48,6 +48,7 @@ mod tests {
 
     #[test]
     fn load_parses_valid_json() {
+        let _serial = crate::test_support::config_serial_lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(&path, r#"{"key": "value", "n": 42}"#).unwrap();
@@ -63,6 +64,7 @@ mod tests {
 
     #[test]
     fn missing_file_yields_none() {
+        let _serial = crate::test_support::config_serial_lock();
         std::env::set_var("HAKO_CONFIG_PATH", "/nonexistent/hako_config_does_not_exist.json");
         let cfg = hako_config_load().unwrap();
         std::env::remove_var("HAKO_CONFIG_PATH");
@@ -71,6 +73,7 @@ mod tests {
 
     #[test]
     fn invalid_json_is_error() {
+        let _serial = crate::test_support::config_serial_lock();
         std::env::set_var("HAKO_CONFIG_PATH", "/nonexistent/invalid.json");
         // fall through: write invalid file by pointing at a temp file
         std::env::remove_var("HAKO_CONFIG_PATH");

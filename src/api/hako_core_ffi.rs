@@ -679,10 +679,11 @@ mod tests {
     static LOAD_HOOK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// Serialise the tests that mutate the process-global master slot and
-    /// `HAKO_CONFIG_PATH` (cargo runs tests in threads of one process).
+    /// `HAKO_CONFIG_PATH` (cargo runs tests in threads of one process). Delegates
+    /// to the crate-wide config serialisation lock so the mmap / config-loader
+    /// tests that read `HAKO_CONFIG_PATH` concurrently are covered too.
     fn master_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static SERIAL: Mutex<()> = Mutex::new(());
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+        crate::test_support::config_serial_lock()
     }
 
     #[test]
