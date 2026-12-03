@@ -222,6 +222,17 @@ impl HakoSharedMemory {
         Ok(unsafe { base.byte_add(SHARED_MEMORY_PAYLOAD_OFFSET) })
     }
 
+    /// Payload pointer into the mapped region (base + payload offset), or
+    /// NULL when nothing is mapped. Mirrors C++ `&info->addr->data[0]`.
+    pub fn payload_ptr(&self) -> *mut u8 {
+        match self.mmap.as_ref() {
+            Some(mmap) => unsafe {
+                (mmap.as_ptr() as *mut u8).byte_add(SHARED_MEMORY_PAYLOAD_OFFSET)
+            },
+            None => std::ptr::null_mut(),
+        }
+    }
+
     /// Acquire the flock-based master lock on this segment and return the
     /// payload pointer (mirrors C++ `HakoSharedMemoryMmap::lock_memory`).
     pub fn lock_memory(&mut self, _id: i32) -> *mut u8 {
@@ -230,10 +241,7 @@ impl HakoSharedMemory {
         // (and the compiler cannot hoist the shared-memory reads out of the
         // conductor's tight loop, which has no other synchronization).
         hako_sem_flock::master_lock(self.sem_id);
-        match self.mmap.as_mut() {
-            Some(mmap) => unsafe { mmap.as_mut_ptr().byte_add(SHARED_MEMORY_PAYLOAD_OFFSET) },
-            None => std::ptr::null_mut(),
-        }
+        self.payload_ptr()
     }
 
     /// Release the flock-based master lock on this segment (mirrors C++
