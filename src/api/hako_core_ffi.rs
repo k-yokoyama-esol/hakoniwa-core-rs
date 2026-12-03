@@ -1363,9 +1363,26 @@ mod tests {
         }
     }
 
+    /// ABI guard for [`HakoMasterLockInspection`]: the C header
+    /// (`sources/core/include/hako_core.hpp`) mirrors this layout, so pin the
+    /// size and field offsets exactly. Keep in sync with the C `offsetof`
+    /// check in the pro build.
     #[test]
-    fn master_lock_ffi_acquire_release() {
-        let _serial = master_test_lock();
+    fn master_lock_inspection_abi_layout() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<HakoMasterLockInspection>(), 304);
+        assert_eq!(offset_of!(HakoMasterLockInspection, health), 0);
+        assert_eq!(offset_of!(HakoMasterLockInspection, state), 4);
+        assert_eq!(offset_of!(HakoMasterLockInspection, counter), 8);
+        assert_eq!(offset_of!(HakoMasterLockInspection, owner_pid), 16);
+        assert_eq!(offset_of!(HakoMasterLockInspection, owner_start_token), 24);
+        assert_eq!(offset_of!(HakoMasterLockInspection, generation), 32);
+        assert_eq!(offset_of!(HakoMasterLockInspection, unknown_cause), 40);
+        assert_eq!(offset_of!(HakoMasterLockInspection, reason), 44);
+    }
+
+    #[test]
+    fn master_lock_ffi_acquire_release() {        let _serial = master_test_lock();
         let _cfg = TestConfig::new();
 
         // Create the flock via the FFI, mirroring the C++ recovery tests.
