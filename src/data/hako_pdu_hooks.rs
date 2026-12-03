@@ -14,7 +14,7 @@
 //! while `HakoProData` lives in the C++ `hako` library. The conductor binary
 //! exports no dynamic symbols, so the `.so` cannot call back into C++ by
 //! symbol lookup; instead `hako::init()` (conductor-only) registers two
-//! `extern "C"` trampolines here via [`hako_rust_register_pdu_hooks`], and
+//! `extern "C"` trampolines here via [`hako_register_pdu_hooks`], and
 //! `HakoMasterData::create_pdu_data` / `destroy_pdu_data` fire them at the
 //! same points the C++ reference fires the extension hooks.
 //!
@@ -54,7 +54,7 @@ fn load_hook(slot: &AtomicUsize) -> Option<HookFn> {
 /// for a hook clears it. The pointers must remain valid for the process
 /// lifetime; the C++ side stores them in static trampolines, so they do.
 #[no_mangle]
-pub extern "C" fn hako_rust_register_pdu_hooks(on_create: Option<HookFn>, on_reset: Option<HookFn>) {
+pub extern "C" fn hako_register_pdu_hooks(on_create: Option<HookFn>, on_reset: Option<HookFn>) {
     let create_val = on_create.map_or(0, |f| f as usize);
     let reset_val = on_reset.map_or(0, |f| f as usize);
     ON_PDU_DATA_CREATE.store(create_val, Ordering::SeqCst);
@@ -70,7 +70,7 @@ pub extern "C" fn hako_rust_register_pdu_hooks(on_create: Option<HookFn>, on_res
 /// `hako_asset_check_data_recv_event()` observes. The Rust locking
 /// `write_pdu()` fires these trampolines at the same points.
 #[no_mangle]
-pub extern "C" fn hako_rust_register_pdu_write_hooks(
+pub extern "C" fn hako_register_pdu_write_hooks(
     on_before_write: Option<BeforeWriteHookFn>,
     on_write: Option<WriteHookFn>,
 ) {
@@ -90,7 +90,7 @@ pub extern "C" fn hako_rust_register_pdu_write_hooks(
 /// [`fire_on_pdu_data_load`] is called from the Rust `HakoPduData::load()` at
 /// the same point. Passing `None` clears the hook.
 #[no_mangle]
-pub extern "C" fn hako_rust_register_pdu_load_hook(on_load: Option<HookFn>) {
+pub extern "C" fn hako_register_pdu_load_hook(on_load: Option<HookFn>) {
     let load_val = on_load.map_or(0, |f| f as usize);
     ON_PDU_DATA_LOAD.store(load_val, Ordering::SeqCst);
 }

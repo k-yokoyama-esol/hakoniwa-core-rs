@@ -9,7 +9,7 @@
 //!
 //! # Master-data singleton
 //!
-//! [`hako_rust_master_init`] / [`hako_rust_master_load`] install a
+//! [`hako_master_create`] / [`hako_master_load`] install a
 //! process-lifetime [`HakoMasterData`] wrapper (the FFI analogue of the C++
 //! `static std::shared_ptr<HakoMasterData> master_data_ptr` in
 //! `hako_pro.cpp`). It is a *separate mapping* from the cxx-bridge
@@ -25,8 +25,8 @@
 //!
 //! # Region API
 //!
-//! [`hako_rust_shm_create_memory`] / [`hako_rust_shm_load_memory`] /
-//! [`hako_rust_shm_destroy_memory`] manage named segments (the pro table
+//! [`hako_shm_create_memory`] / [`hako_shm_load_memory`] /
+//! [`hako_shm_destroy_memory`] manage named segments (the pro table
 //! region `HAKO_SHARED_MEMORY_ID_1` and friends) through the same mmap
 //! backend the controllers use, keyed by id in a process-global map. The
 //! payload pointer returned by `load` stays valid until the matching
@@ -120,7 +120,7 @@ fn leak_cstring(value: &str) -> *const c_char {
 /// # Safety
 /// `shm_type` must be NULL or a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn hako_rust_master_init(shm_type: *const c_char) -> bool {
+pub unsafe extern "C" fn hako_master_create(shm_type: *const c_char) -> bool {
     // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
     let shm_type = unsafe { cstr_or(shm_type, "mmap") };
     let mut slot = lock_slot(&MASTER);
@@ -147,7 +147,7 @@ pub unsafe extern "C" fn hako_rust_master_init(shm_type: *const c_char) -> bool 
 /// # Safety
 /// `shm_type` must be NULL or a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn hako_rust_master_load(shm_type: *const c_char) -> bool {
+pub unsafe extern "C" fn hako_master_load(shm_type: *const c_char) -> bool {
     // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
     let shm_type = unsafe { cstr_or(shm_type, "mmap") };
     let mut slot = lock_slot(&MASTER);
@@ -171,7 +171,7 @@ pub unsafe extern "C" fn hako_rust_master_load(shm_type: *const c_char) -> bool 
 /// Tear down the master-data segment and clear the slot. Mirrors C++
 /// `master_data_ptr->destroy()` followed by `master_data_ptr = nullptr`.
 #[no_mangle]
-pub extern "C" fn hako_rust_master_destroy() {
+pub extern "C" fn hako_master_destroy() {
     let mut slot = lock_slot(&MASTER);
     if let Some(entry) = slot.take() {
         // SAFETY: `data` points at the wrapper leaked by init/load; the slot
@@ -191,7 +191,7 @@ pub extern "C" fn hako_rust_master_destroy() {
 /// `master_data_ptr->get_shm_type().c_str()`. Returns NULL when the master
 /// data is not initialised.
 #[no_mangle]
-pub extern "C" fn hako_rust_master_get_shm_type() -> *const c_char {
+pub extern "C" fn hako_master_get_shm_type() -> *const c_char {
     let slot = lock_slot(&MASTER);
     match slot.as_ref() {
         Some(entry) => entry.shm_type,
@@ -202,7 +202,7 @@ pub extern "C" fn hako_rust_master_get_shm_type() -> *const c_char {
 /// Set the asset heartbeat timeout (µs). Mirrors C++
 /// `master_data_ptr->set_asset_timeout_usec()`.
 #[no_mangle]
-pub extern "C" fn hako_rust_master_set_asset_timeout_usec(timeout_usec: HakoTimeType) {
+pub extern "C" fn hako_master_set_asset_timeout_usec(timeout_usec: HakoTimeType) {
     let slot = lock_slot(&MASTER);
     if let Some(entry) = slot.as_ref() {
         // SAFETY: exclusive access under the slot mutex (see `destroy`).
@@ -212,7 +212,7 @@ pub extern "C" fn hako_rust_master_set_asset_timeout_usec(timeout_usec: HakoTime
 
 /// Acquire the data-exclusive master lock. Mirrors C++ `lock()`.
 #[no_mangle]
-pub extern "C" fn hako_rust_master_lock() {
+pub extern "C" fn hako_master_lock() {
     let slot = lock_slot(&MASTER);
     if let Some(entry) = slot.as_ref() {
         // SAFETY: exclusive access under the slot mutex (see `destroy`).
@@ -222,7 +222,7 @@ pub extern "C" fn hako_rust_master_lock() {
 
 /// Release the data-exclusive master lock. Mirrors C++ `unlock()`.
 #[no_mangle]
-pub extern "C" fn hako_rust_master_unlock() {
+pub extern "C" fn hako_master_unlock() {
     let slot = lock_slot(&MASTER);
     if let Some(entry) = slot.as_ref() {
         // SAFETY: exclusive access under the slot mutex (see `destroy`).
@@ -234,7 +234,7 @@ pub extern "C" fn hako_rust_master_unlock() {
 /// `is_locked()` (the guard `hako::log::add` consults before appending).
 /// Returns `false` when the master data is not initialised.
 #[no_mangle]
-pub extern "C" fn hako_rust_master_is_locked() -> bool {
+pub extern "C" fn hako_master_is_locked() -> bool {
     let slot = lock_slot(&MASTER);
     match slot.as_ref() {
         // SAFETY: read-only access under the slot mutex (see `destroy`).
@@ -247,7 +247,7 @@ pub extern "C" fn hako_rust_master_is_locked() -> bool {
 /// `get_master_pid()` (the pid guard in `hako::destroy()`). Returns 0 when
 /// the master data is not attached.
 #[no_mangle]
-pub extern "C" fn hako_rust_master_get_master_pid() -> u32 {
+pub extern "C" fn hako_master_get_master_pid() -> u32 {
     let slot = lock_slot(&MASTER);
     match slot.as_ref() {
         Some(entry) => {
@@ -268,7 +268,7 @@ pub extern "C" fn hako_rust_master_get_master_pid() -> u32 {
 /// C++ `ref_time_nolock()` — the caller must hold the master lock. Returns
 /// NULL when the master data is not attached.
 #[no_mangle]
-pub extern "C" fn hako_rust_master_ref_time() -> *mut HakoTimeSetType {
+pub extern "C" fn hako_master_ref_time() -> *mut HakoTimeSetType {
     let slot = lock_slot(&MASTER);
     match slot.as_ref() {
         Some(entry) => {
@@ -292,7 +292,7 @@ pub extern "C" fn hako_rust_master_ref_time() -> *mut HakoTimeSetType {
 /// # Safety
 /// All pointer arguments must be NULL or valid NUL-terminated C strings.
 #[no_mangle]
-pub unsafe extern "C" fn hako_rust_master_add_log(
+pub unsafe extern "C" fn hako_master_add_log(
     level: *const c_char,
     file: *const c_char,
     line: u32,
@@ -331,7 +331,7 @@ pub unsafe extern "C" fn hako_rust_master_add_log(
 /// this process has not mapped them yet. No-op when the master data is not
 /// initialised or no channels exist.
 #[no_mangle]
-pub extern "C" fn hako_rust_trigger_pdu_data_load() {
+pub extern "C" fn hako_trigger_pdu_data_load() {
     let slot = lock_slot(&MASTER);
     let Some(entry) = slot.as_ref() else {
         return;
@@ -351,7 +351,7 @@ pub extern "C" fn hako_rust_trigger_pdu_data_load() {
 /// # Safety
 /// `robo_name` must be a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn hako_rust_pdu_get_channel(
+pub unsafe extern "C" fn hako_pdu_get_channel(
     robo_name: *const c_char,
     channel_id: i32,
 ) -> i32 {
@@ -375,7 +375,7 @@ pub unsafe extern "C" fn hako_rust_pdu_get_channel(
 /// # Safety
 /// `robo_name` must be a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn hako_rust_pdu_create_lchannel(
+pub unsafe extern "C" fn hako_pdu_create_lchannel(
     robo_name: *const c_char,
     channel_id: i32,
     size: usize,
@@ -398,7 +398,7 @@ pub unsafe extern "C" fn hako_rust_pdu_create_lchannel(
 /// Whether a PDU channel table exists for the current asset count. Mirrors
 /// C++ `master_data_->get_pdu_data()->is_pdu_created()`.
 #[no_mangle]
-pub extern "C" fn hako_rust_pdu_is_created() -> bool {
+pub extern "C" fn hako_pdu_is_created() -> bool {
     let slot = lock_slot(&MASTER);
     let Some(entry) = slot.as_ref() else {
         return false;
@@ -417,7 +417,7 @@ pub extern "C" fn hako_rust_pdu_is_created() -> bool {
 /// # Safety
 /// `pdu_data` must point at `len` readable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn hako_rust_pdu_write(
+pub unsafe extern "C" fn hako_pdu_write(
     channel_id: i32,
     pdu_data: *const u8,
     len: usize,
@@ -440,7 +440,7 @@ pub unsafe extern "C" fn hako_rust_pdu_write(
 /// # Safety
 /// `pdu_data` must point at `len` writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn hako_rust_pdu_read(
+pub unsafe extern "C" fn hako_pdu_read(
     asset_id: i32,
     channel_id: i32,
     pdu_data: *mut u8,
@@ -464,7 +464,7 @@ pub unsafe extern "C" fn hako_rust_pdu_read(
 /// # Safety
 /// `pdu_data` must point at `len` writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn hako_rust_pdu_read_for_external(
+pub unsafe extern "C" fn hako_pdu_read_for_external(
     channel_id: i32,
     pdu_data: *mut u8,
     len: usize,
@@ -486,7 +486,7 @@ pub unsafe extern "C" fn hako_rust_pdu_read_for_external(
 /// `master_data_->get_pdu_data()->read_pdu_spin_lock()` (`asset_id < 0`
 /// claims the external slot).
 #[no_mangle]
-pub extern "C" fn hako_rust_pdu_read_spin_lock(asset_id: i32, channel_id: i32) -> bool {
+pub extern "C" fn hako_pdu_read_spin_lock(asset_id: i32, channel_id: i32) -> bool {
     let slot = lock_slot(&MASTER);
     let Some(entry) = slot.as_ref() else {
         return false;
@@ -499,10 +499,10 @@ pub extern "C" fn hako_rust_pdu_read_spin_lock(asset_id: i32, channel_id: i32) -
     data.get_pdu_data_mut().read_pdu_spin_lock(asset_id, channel_id)
 }
 
-/// Release the reader-busy flag taken by [`hako_rust_pdu_read_spin_lock`].
+/// Release the reader-busy flag taken by [`hako_pdu_read_spin_lock`].
 /// Mirrors C++ `master_data_->get_pdu_data()->read_pdu_spin_unlock()`.
 #[no_mangle]
-pub extern "C" fn hako_rust_pdu_read_spin_unlock(asset_id: i32, channel_id: i32) -> bool {
+pub extern "C" fn hako_pdu_read_spin_unlock(asset_id: i32, channel_id: i32) -> bool {
     let slot = lock_slot(&MASTER);
     let Some(entry) = slot.as_ref() else {
         return false;
@@ -522,7 +522,7 @@ pub extern "C" fn hako_rust_pdu_read_spin_unlock(asset_id: i32, channel_id: i32)
 /// # Safety
 /// `name` must be a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn hako_rust_master_get_asset_id_nolock(name: *const c_char) -> i32 {
+pub unsafe extern "C" fn hako_master_get_asset_id_nolock(name: *const c_char) -> i32 {
     // SAFETY: FFI contract — `name` is a valid C string.
     let name = unsafe { cstr_or(name, "") };
     let slot = lock_slot(&MASTER);
@@ -544,7 +544,7 @@ pub unsafe extern "C" fn hako_rust_master_get_asset_id_nolock(name: *const c_cha
 /// `master_data_->ref_state_nolock()` (compared against `HakoSim_Running`).
 /// Returns the state discriminant, or -1 when the master is not attached.
 #[no_mangle]
-pub extern "C" fn hako_rust_master_ref_state_nolock() -> i32 {
+pub extern "C" fn hako_master_ref_state_nolock() -> i32 {
     let slot = lock_slot(&MASTER);
     let Some(entry) = slot.as_ref() else {
         return -1;
@@ -568,7 +568,7 @@ pub extern "C" fn hako_rust_master_ref_state_nolock() -> i32 {
 /// # Safety
 /// `shm_type` must be NULL or a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn hako_rust_shm_create_memory(
+pub unsafe extern "C" fn hako_shm_create_memory(
     shm_type: *const c_char,
     id: i32,
     size: usize,
@@ -588,13 +588,13 @@ pub unsafe extern "C" fn hako_rust_shm_create_memory(
 
 /// Attach to an existing region and return its payload pointer. Mirrors C++
 /// `->load_memory(id, size)`. The pointer stays valid until the matching
-/// [`hako_rust_shm_destroy_memory`] (or a replacing create) for `id`.
+/// [`hako_shm_destroy_memory`] (or a replacing create) for `id`.
 /// Returns NULL when the segment cannot be opened or validated.
 ///
 /// # Safety
 /// `shm_type` must be NULL or a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn hako_rust_shm_load_memory(
+pub unsafe extern "C" fn hako_shm_load_memory(
     shm_type: *const c_char,
     id: i32,
     size: usize,
@@ -616,7 +616,7 @@ pub unsafe extern "C" fn hako_rust_shm_load_memory(
 /// file). Mirrors C++ `->destroy_memory(id)`. Returns `false` when no region
 /// is registered or the backing file cannot be truncated.
 #[no_mangle]
-pub extern "C" fn hako_rust_shm_destroy_memory(id: i32) -> bool {
+pub extern "C" fn hako_shm_destroy_memory(id: i32) -> bool {
     let mut regions = lock_slot(regions());
     match regions.remove(&id) {
         Some(mut shmem) => shmem.destroy_memory(id).is_ok(),
@@ -627,7 +627,7 @@ pub extern "C" fn hako_rust_shm_destroy_memory(id: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::hako_pdu_hooks::{fire_on_pdu_data_load, hako_rust_register_pdu_load_hook};
+    use crate::data::hako_pdu_hooks::{fire_on_pdu_data_load, hako_register_pdu_load_hook};
 
     /// Unique region id per test process, outside the backend's static key
     /// range (`0x0100`–`0x0105`), mirroring the `hako_shared_memory` tests.
@@ -692,20 +692,20 @@ mod tests {
         let _cfg = TestConfig::new();
 
         // SAFETY: NULL shm_type is allowed (defaults to "mmap").
-        assert!(unsafe { hako_rust_master_init(std::ptr::null()) });
+        assert!(unsafe { hako_master_create(std::ptr::null()) });
         // Second init is a no-op success (C++ nullptr guard parity).
         // SAFETY: as above.
-        assert!(unsafe { hako_rust_master_init(std::ptr::null()) });
+        assert!(unsafe { hako_master_create(std::ptr::null()) });
 
-        let shm_type = hako_rust_master_get_shm_type();
+        let shm_type = hako_master_get_shm_type();
         assert!(!shm_type.is_null());
         // SAFETY: the FFI returned a valid C string.
         assert_eq!(unsafe { CStr::from_ptr(shm_type) }.to_str().unwrap(), "mmap");
 
-        let pid = hako_rust_master_get_master_pid();
+        let pid = hako_master_get_master_pid();
         assert_eq!(pid, std::process::id());
 
-        let timep = hako_rust_master_ref_time();
+        let timep = hako_master_ref_time();
         assert!(!timep.is_null());
         // SAFETY: the pointer targets the mapped time struct; single-threaded
         // under the test serialisation lock.
@@ -714,11 +714,11 @@ mod tests {
             assert_eq!((*timep).delta, 12345);
         }
 
-        assert!(!hako_rust_master_is_locked());
-        hako_rust_master_lock();
-        assert!(hako_rust_master_is_locked());
-        hako_rust_master_unlock();
-        assert!(!hako_rust_master_is_locked());
+        assert!(!hako_master_is_locked());
+        hako_master_lock();
+        assert!(hako_master_is_locked());
+        hako_master_unlock();
+        assert!(!hako_master_is_locked());
 
         // add_log must not panic while unlocked, and must be discarded (not
         // corrupt the queue) while locked.
@@ -726,7 +726,7 @@ mod tests {
         let lvl = CString::new("INFO").unwrap();
         // SAFETY: valid C strings / NULL.
         unsafe {
-            hako_rust_master_add_log(
+            hako_master_add_log(
                 lvl.as_ptr(),
                 std::ptr::null(),
                 1,
@@ -734,10 +734,10 @@ mod tests {
                 msg.as_ptr(),
             );
         }
-        hako_rust_master_lock();
+        hako_master_lock();
         // SAFETY: valid C strings / NULL.
         unsafe {
-            hako_rust_master_add_log(
+            hako_master_add_log(
                 lvl.as_ptr(),
                 std::ptr::null(),
                 2,
@@ -745,12 +745,12 @@ mod tests {
                 msg.as_ptr(),
             );
         }
-        hako_rust_master_unlock();
+        hako_master_unlock();
 
-        hako_rust_master_destroy();
-        assert!(hako_rust_master_get_shm_type().is_null());
-        assert_eq!(hako_rust_master_get_master_pid(), 0);
-        assert!(hako_rust_master_ref_time().is_null());
+        hako_master_destroy();
+        assert!(hako_master_get_shm_type().is_null());
+        assert_eq!(hako_master_get_master_pid(), 0);
+        assert!(hako_master_ref_time().is_null());
     }
 
     #[test]
@@ -761,25 +761,25 @@ mod tests {
         let size = 4096usize;
 
         // SAFETY: NULL shm_type is allowed (defaults to "mmap").
-        assert!(unsafe { hako_rust_shm_create_memory(std::ptr::null(), id, size) });
+        assert!(unsafe { hako_shm_create_memory(std::ptr::null(), id, size) });
         // SAFETY: as above.
-        let p1 = unsafe { hako_rust_shm_load_memory(std::ptr::null(), id, size) };
+        let p1 = unsafe { hako_shm_load_memory(std::ptr::null(), id, size) };
         assert!(!p1.is_null());
         // The payload is writable and visible through a second mapping.
         // SAFETY: p1 points at `size` bytes of the mapped payload.
         unsafe { std::ptr::write_bytes(p1, 0xAB, size) };
         // SAFETY: as above.
-        let p2 = unsafe { hako_rust_shm_load_memory(std::ptr::null(), id, size) };
+        let p2 = unsafe { hako_shm_load_memory(std::ptr::null(), id, size) };
         assert!(!p2.is_null());
         // SAFETY: p2 points at the same backing file's payload.
         assert_eq!(unsafe { *p2 }, 0xAB);
 
-        assert!(hako_rust_shm_destroy_memory(id));
+        assert!(hako_shm_destroy_memory(id));
         // Destroying twice reports false (no region registered).
-        assert!(!hako_rust_shm_destroy_memory(id));
+        assert!(!hako_shm_destroy_memory(id));
         // Loading a destroyed (truncated) segment fails cleanly.
         // SAFETY: as above.
-        assert!(unsafe { hako_rust_shm_load_memory(std::ptr::null(), id, size) }.is_null());
+        assert!(unsafe { hako_shm_load_memory(std::ptr::null(), id, size) }.is_null());
     }
 
     #[test]
@@ -787,14 +787,14 @@ mod tests {
         let _serial = master_test_lock();
         let before = LOAD_HOOK_COUNT.load(std::sync::atomic::Ordering::SeqCst);
 
-        hako_rust_register_pdu_load_hook(Some(count_load_hook));
+        hako_register_pdu_load_hook(Some(count_load_hook));
         fire_on_pdu_data_load();
         assert_eq!(
             LOAD_HOOK_COUNT.load(std::sync::atomic::Ordering::SeqCst),
             before + 1
         );
 
-        hako_rust_register_pdu_load_hook(None);
+        hako_register_pdu_load_hook(None);
         fire_on_pdu_data_load();
         assert_eq!(
             LOAD_HOOK_COUNT.load(std::sync::atomic::Ordering::SeqCst),
@@ -806,7 +806,7 @@ mod tests {
     fn trigger_pdu_data_load_without_master_is_noop() {
         let _serial = master_test_lock();
         // No master slot installed (other tests destroy it); must not crash.
-        hako_rust_trigger_pdu_data_load();
+        hako_trigger_pdu_data_load();
     }
 
     #[test]
@@ -815,46 +815,46 @@ mod tests {
         let _cfg = TestConfig::new();
 
         // SAFETY: NULL shm_type is allowed (defaults to "mmap").
-        assert!(unsafe { hako_rust_master_init(std::ptr::null()) });
+        assert!(unsafe { hako_master_create(std::ptr::null()) });
 
         let robo = CString::new("ffi-robot").unwrap();
         // Fresh master: no channels, no assets, state Stopped (zeroed).
-        assert!(!hako_rust_pdu_is_created());
+        assert!(!hako_pdu_is_created());
         // SAFETY: valid C string.
-        assert_eq!(unsafe { hako_rust_pdu_get_channel(robo.as_ptr(), 7) }, -1);
+        assert_eq!(unsafe { hako_pdu_get_channel(robo.as_ptr(), 7) }, -1);
         // SAFETY: valid C string.
-        assert_eq!(unsafe { hako_rust_master_get_asset_id_nolock(robo.as_ptr()) }, -1);
-        assert_eq!(hako_rust_master_ref_state_nolock(), 0);
+        assert_eq!(unsafe { hako_master_get_asset_id_nolock(robo.as_ptr()) }, -1);
+        assert_eq!(hako_master_ref_state_nolock(), 0);
 
         // Register a logical channel and resolve it back.
         // SAFETY: valid C string.
-        assert!(unsafe { hako_rust_pdu_create_lchannel(robo.as_ptr(), 7, 64) });
+        assert!(unsafe { hako_pdu_create_lchannel(robo.as_ptr(), 7, 64) });
         // Idempotent: second call finds the existing mapping.
         // SAFETY: as above.
-        assert!(unsafe { hako_rust_pdu_create_lchannel(robo.as_ptr(), 7, 64) });
+        assert!(unsafe { hako_pdu_create_lchannel(robo.as_ptr(), 7, 64) });
         // SAFETY: valid C string.
-        let real = unsafe { hako_rust_pdu_get_channel(robo.as_ptr(), 7) };
+        let real = unsafe { hako_pdu_get_channel(robo.as_ptr(), 7) };
         assert_eq!(real, 0);
         // Unknown logical id for the same robot stays unresolved.
         // SAFETY: valid C string.
-        assert_eq!(unsafe { hako_rust_pdu_get_channel(robo.as_ptr(), 8) }, -1);
+        assert_eq!(unsafe { hako_pdu_get_channel(robo.as_ptr(), 8) }, -1);
 
         // The payload region is not created (asset_num == 0), so the locking
         // write path must refuse rather than dereference a null pdu_.
         let payload = [0u8; 8];
         // SAFETY: payload points at 8 readable bytes.
-        assert!(!unsafe { hako_rust_pdu_write(real, payload.as_ptr(), payload.len()) });
+        assert!(!unsafe { hako_pdu_write(real, payload.as_ptr(), payload.len()) });
 
         // Reader busy flags live in the meta table and work without pdu_.
-        assert!(hako_rust_pdu_read_spin_lock(0, real));
-        assert!(hako_rust_pdu_read_spin_unlock(0, real));
+        assert!(hako_pdu_read_spin_lock(0, real));
+        assert!(hako_pdu_read_spin_unlock(0, real));
 
-        hako_rust_master_destroy();
+        hako_master_destroy();
         // All PDU entry points degrade cleanly after destroy.
-        assert!(!hako_rust_pdu_is_created());
+        assert!(!hako_pdu_is_created());
         // SAFETY: valid C string.
-        assert_eq!(unsafe { hako_rust_pdu_get_channel(robo.as_ptr(), 7) }, -1);
-        assert_eq!(hako_rust_master_ref_state_nolock(), -1);
-        assert!(!hako_rust_pdu_read_spin_lock(0, 0));
+        assert_eq!(unsafe { hako_pdu_get_channel(robo.as_ptr(), 7) }, -1);
+        assert_eq!(hako_master_ref_state_nolock(), -1);
+        assert!(!hako_pdu_read_spin_lock(0, 0));
     }
 }
