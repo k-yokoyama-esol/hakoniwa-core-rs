@@ -250,6 +250,14 @@ impl HakoSharedMemory {
         hako_sem_flock::master_unlock(self.sem_id);
     }
 
+    /// Semaphore id of this segment (C++ `SharedMemoryInfoType::sem_id`).
+    ///
+    /// Exposed for the FFI region API, whose `destroy_memory` mirrors the C++
+    /// `destroy_memory` by releasing the semaphore after unmapping.
+    pub fn sem_id(&self) -> i32 {
+        self.sem_id
+    }
+
     pub fn get_semid(&self, _id: i32) -> i32 {
         // File locking ID
         1

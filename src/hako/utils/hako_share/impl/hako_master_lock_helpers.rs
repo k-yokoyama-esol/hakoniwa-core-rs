@@ -5,11 +5,14 @@
 //! fall through to a default name, so this port mirrors that behaviour.
 
 /// Health of a master lock as reported by inspection.
+///
+/// The discriminants are part of the flat FFI ABI (`hako_sem_flock_inspect`)
+/// and match the C++ `enum class MasterLockHealth` declaration order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MasterLockHealth {
-    Ok,
-    Abort,
-    Unknown,
+    Ok = 0,
+    Abort = 1,
+    Unknown = 2,
 }
 
 /// State of a master lock as reported by inspection.
@@ -22,15 +25,17 @@ pub enum MasterLockState {
 }
 
 /// Cause of an unknown master-lock health as reported by inspection.
+/// The discriminants are part of the flat FFI ABI and match the C++
+/// `enum class MasterLockUnknownCause` declaration order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MasterLockUnknownCause {
-    None,
-    Identity,
-    Format,
-    Corrupt,
-    Unsupported,
-    Contention,
-    System,
+    None = 0,
+    Identity = 1,
+    Format = 2,
+    Corrupt = 3,
+    Unsupported = 4,
+    Contention = 5,
+    System = 6,
 }
 
 /// Human-readable health name; falls back to `"UNKNOWN"`.

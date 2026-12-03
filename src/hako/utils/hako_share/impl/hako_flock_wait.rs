@@ -158,6 +158,49 @@ pub fn hako_flock_wait_checkpoint(started_at_ms: u64) -> Result<(), HakoFlockWai
     Ok(())
 }
 
+// ============================================================================
+// FFI scope bridge
+// ============================================================================
+
+thread_local! {
+    /// Stack of thread-local states saved by [`hako_flock_wait_push`], so a
+    /// C `HakoFlockWaitScope` (constructed/destructed across the FFI boundary)
+    /// nests exactly like the RAII [`HakoFlockWaitScope`].
+    static WAIT_FFI_STACK: RefCell<Vec<(bool, HakoFlockWaitOptions)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Enable a bounded file-lock wait for the calling thread (FFI form of
+/// [`HakoFlockWaitScope::new`]).
+///
+/// `interrupted` is a non-owning pointer to a caller-owned counter polled by
+/// the wait loops (C `volatile sig_atomic_t*`); NULL means no interruption
+/// source. The pointer must stay valid until the matching
+/// [`hako_flock_wait_pop`].
+pub fn hako_flock_wait_push(timeout_ms: u32, interrupted: *mut i32) {
+    // SAFETY: the C++ scope guarantees the pointer (when non-null) outlives
+    // the pushed scope, mirroring the C++ `const volatile sig_atomic_t*`.
+    let options = HakoFlockWaitOptions {
+        timeout_ms,
+        interrupted: NonNull::new(interrupted as *mut AtomicI32),
+    };
+    let previous_options = WAIT_OPTIONS.with(|cell| *cell.borrow());
+    let previous_enabled = WAIT_ENABLED.with(|cell| cell.swap(true, Ordering::Relaxed));
+    WAIT_OPTIONS.with(|cell| *cell.borrow_mut() = options);
+    WAIT_FFI_STACK.with(|stack| stack.borrow_mut().push((previous_enabled, previous_options)));
+}
+
+/// Restore the bounded-wait state saved by the matching
+/// [`hako_flock_wait_push`] (FFI form of `HakoFlockWaitScope::~HakoFlockWaitScope`).
+/// Unmatched pops are no-ops.
+pub fn hako_flock_wait_pop() {
+    let entry = WAIT_FFI_STACK.with(|stack| stack.borrow_mut().pop());
+    if let Some((previous_enabled, previous_options)) = entry {
+        WAIT_OPTIONS.with(|cell| *cell.borrow_mut() = previous_options);
+        WAIT_ENABLED.with(|cell| cell.store(previous_enabled, Ordering::Relaxed));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

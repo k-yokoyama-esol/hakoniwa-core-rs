@@ -25,13 +25,16 @@
 //!
 //! # Region API
 //!
+//! [`hako_shm_open`] produces a process-wide *handle* (the FFI analogue of a
+//! C++ `std::shared_ptr<HakoSharedMemory>` from the factory), and
 //! [`hako_shm_create_memory`] / [`hako_shm_load_memory`] /
-//! [`hako_shm_destroy_memory`] manage named segments (the pro table
-//! region `HAKO_SHARED_MEMORY_ID_1` and friends) through the same mmap
-//! backend the controllers use, keyed by id in a process-global map. The
-//! payload pointer returned by `load` stays valid until the matching
-//! `destroy` (or a `create` replacing the entry) — the same lifetime contract
-//! the C++ `HakoSharedMemoryMmap` object gives its holder.
+//! [`hako_shm_lock_memory`] / [`hako_shm_unlock_memory`] /
+//! [`hako_shm_destroy_memory`] / [`hako_shm_close`] operate on that handle.
+//! Each handle owns its own id-keyed map — exactly the C++
+//! `HakoSharedMemoryMmap::shared_memory_map_` per-object layout — so two
+//! pro objects (e.g. `HakoProData` and `HakoPduData`) never evict each
+//! other's mappings. The payload pointer returned by `load` stays valid
+//! until the matching `destroy` on the same handle.
 //!
 //! # shm_type
 //!
@@ -45,6 +48,10 @@ use std::sync::Mutex;
 
 use crate::data::hako_base_data::HakoTimeSetType;
 use crate::data::hako_master_data::HakoMasterData;
+use crate::hako::utils::hako_share::r#impl::hako_flock_wait;
+use crate::hako::utils::hako_share::r#impl::hako_sem_flock::{
+    self, MasterLockInspection, MasterLockOutcome,
+};
 use crate::share::hako_shared_memory::HakoSharedMemory;
 use crate::types::hako_types::HakoTimeType;
 
@@ -66,18 +73,6 @@ struct MasterSlot {
 unsafe impl Send for MasterSlot {}
 
 static MASTER: Mutex<Option<MasterSlot>> = Mutex::new(None);
-
-/// Process-global region map, keyed by shared-memory id.
-///
-/// Each entry owns the `HakoSharedMemory` (and therefore the `MmapMut`), so
-/// payload pointers handed out by `load` stay valid while the entry lives.
-/// `OnceLock` because `HashMap::new` is not const-evaluable for a `static`.
-static REGIONS: std::sync::OnceLock<Mutex<HashMap<i32, HakoSharedMemory>>> =
-    std::sync::OnceLock::new();
-
-fn regions() -> &'static Mutex<HashMap<i32, HakoSharedMemory>> {
-    REGIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn lock_slot<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     // A panic while the mutex is held means the core is already in an
@@ -558,24 +553,87 @@ pub extern "C" fn hako_master_ref_state_nolock() -> i32 {
     *data.ref_state_nolock() as i32
 }
 
-/// Create a shared-memory region of `size` payload bytes for `id`. Mirrors
-/// C++ `hako_shared_memory_create(shm_type)->create_memory(id, size)`.
+/// Process-wide region handle (FFI analogue of a C++ factory-created
+/// `std::shared_ptr<HakoSharedMemory>`).
 ///
-/// `shm_type` is accepted for call-site parity; the Rust backend is mmap-only.
-/// Replaces (and unmaps) any region previously registered for `id`, so
-/// pointers handed out for `id` by an earlier load become invalid.
+/// Each handle owns its own id-keyed region map, mirroring the C++
+/// `HakoSharedMemoryMmap::shared_memory_map_` **per-object** layout: two pro
+/// objects (e.g. `HakoProData` and `HakoPduData`) mapping different ids
+/// never evict each other's entries, which a shared global map would.
+struct HakoShmInner {
+    regions: Mutex<HashMap<i32, HakoSharedMemory>>,
+}
+
+/// Opaque handle type alias for the C declarations
+/// (`typedef void hako_shm_handle;`).
+pub type HakoShmHandle = std::ffi::c_void;
+
+fn shm_inner(handle: *mut HakoShmHandle) -> Option<&'static HakoShmInner> {
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: FFI contract — the pointer was produced by `hako_shm_open`
+    // and not yet closed.
+    Some(unsafe { &*(handle as *mut HakoShmInner) })
+}
+
+/// Open a new region handle. Mirrors C++
+/// `hako_shared_memory_create(shm_type)` from the pro-layer factory (the
+/// `shm_type` argument is dropped there: the Rust backend is mmap-only).
+/// The returned pointer is only released by [`hako_shm_close`].
+#[no_mangle]
+pub extern "C" fn hako_shm_open() -> *mut HakoShmHandle {
+    Box::leak(Box::new(HakoShmInner {
+        regions: Mutex::new(HashMap::new()),
+    })) as *mut HakoShmInner as *mut HakoShmHandle
+}
+
+/// Close a region handle, unmapping every region it still owns (the backing
+/// files stay on disk, exactly like C++ process teardown with a leaked
+/// `shared_ptr`). Passing NULL or double-closing is undefined; the C++ side
+/// manages this through `shared_ptr` lifetimes.
 ///
 /// # Safety
-/// `shm_type` must be NULL or a valid NUL-terminated C string.
+/// `handle` must be NULL or a pointer returned by [`hako_shm_open`] that has
+/// not been closed yet, with no other thread using it.
+#[no_mangle]
+pub unsafe extern "C" fn hako_shm_close(handle: *mut HakoShmHandle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: FFI contract — the handle is a live `hako_shm_open` result and
+    // is not used afterwards; reclaiming the Box releases every mmap.
+    drop(unsafe { Box::from_raw(handle as *mut HakoShmInner) });
+}
+
+fn handle_regions(handle: *mut HakoShmHandle) -> Option<&'static Mutex<HashMap<i32, HakoSharedMemory>>> {
+    shm_inner(handle).map(|inner| &inner.regions)
+}
+
+/// Create a shared-memory region of `size` payload bytes for `id` on this
+/// handle. Mirrors C++ `shmp_->create_memory(id, size)`: grow-only backing
+/// file, fresh meta header, flock-based semaphore allocated.
+///
+/// `shm_type` is accepted for call-site parity; the Rust backend is mmap-only.
+/// Replaces (and unmaps) any region previously registered for `id` **on this
+/// handle** — other handles are unaffected.
+///
+/// # Safety
+/// `handle` must be NULL or a live [`hako_shm_open`] handle; `shm_type` must
+/// be NULL or a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn hako_shm_create_memory(
+    handle: *mut HakoShmHandle,
     shm_type: *const c_char,
     id: i32,
     size: usize,
 ) -> bool {
     // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
     let _shm_type = unsafe { cstr_or(shm_type, "mmap") };
-    let mut regions = lock_slot(regions());
+    let Some(regions) = handle_regions(handle) else {
+        return false;
+    };
+    let mut regions = lock_slot(regions);
     let mut shmem = HakoSharedMemory::new();
     match shmem.create_memory(id, size) {
         Ok(_) => {
@@ -586,22 +644,32 @@ pub unsafe extern "C" fn hako_shm_create_memory(
     }
 }
 
-/// Attach to an existing region and return its payload pointer. Mirrors C++
-/// `->load_memory(id, size)`. The pointer stays valid until the matching
-/// [`hako_shm_destroy_memory`] (or a replacing create) for `id`.
+/// Attach to an existing region on this handle and return its payload
+/// pointer. Mirrors C++ `shmp_->load_memory(id, size)` including the
+/// existing-key shortcut: when this handle already maps `id`, the current
+/// payload pointer is returned without remapping (pointer stability across
+/// repeated loads, as the C++ pro layer relies on).
 /// Returns NULL when the segment cannot be opened or validated.
 ///
 /// # Safety
-/// `shm_type` must be NULL or a valid NUL-terminated C string.
+/// `handle` must be NULL or a live [`hako_shm_open`] handle; `shm_type` must
+/// be NULL or a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn hako_shm_load_memory(
+    handle: *mut HakoShmHandle,
     shm_type: *const c_char,
     id: i32,
     size: usize,
 ) -> *mut u8 {
     // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
     let _shm_type = unsafe { cstr_or(shm_type, "mmap") };
-    let mut regions = lock_slot(regions());
+    let Some(regions) = handle_regions(handle) else {
+        return std::ptr::null_mut();
+    };
+    let mut regions = lock_slot(regions);
+    if let Some(shmem) = regions.get(&id) {
+        return shmem.payload_ptr();
+    }
     let mut shmem = HakoSharedMemory::new();
     match shmem.load_memory(id, size) {
         Ok(ptr) => {
@@ -612,16 +680,465 @@ pub unsafe extern "C" fn hako_shm_load_memory(
     }
 }
 
-/// Release the region registered for `id` (unmap + truncate the backing
-/// file). Mirrors C++ `->destroy_memory(id)`. Returns `false` when no region
-/// is registered or the backing file cannot be truncated.
+/// Acquire the flock-based master lock on `id` and return its payload
+/// pointer. Mirrors C++ `shmp_->lock_memory(id)`. Returns NULL when the
+/// handle does not map `id` (the C++ shim surfaces that as an error).
+///
+/// # Safety
+/// `handle` must be NULL or a live [`hako_shm_open`] handle.
 #[no_mangle]
-pub extern "C" fn hako_shm_destroy_memory(id: i32) -> bool {
-    let mut regions = lock_slot(regions());
+pub unsafe extern "C" fn hako_shm_lock_memory(
+    handle: *mut HakoShmHandle,
+    id: i32,
+) -> *mut u8 {
+    let Some(regions) = handle_regions(handle) else {
+        return std::ptr::null_mut();
+    };
+    let mut regions = lock_slot(regions);
+    match regions.get_mut(&id) {
+        Some(shmem) => shmem.lock_memory(id),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Release the master lock on `id`. Mirrors C++ `shmp_->unlock_memory(id)`.
+/// No-op when the handle does not map `id`.
+///
+/// # Safety
+/// `handle` must be NULL or a live [`hako_shm_open`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn hako_shm_unlock_memory(handle: *mut HakoShmHandle, id: i32) {
+    let Some(regions) = handle_regions(handle) else {
+        return;
+    };
+    let mut regions = lock_slot(regions);
+    if let Some(shmem) = regions.get_mut(&id) {
+        shmem.unlock_memory(id);
+    }
+}
+
+/// Release the region registered for `id` on this handle: unmap the segment
+/// and destroy its semaphore, **leaving the backing file on disk** — exactly
+/// the C++ `destroy_memory` semantics (truncating would SIGBUS any other
+/// process still holding the mapping). Returns `false` when the handle does
+/// not map `id`.
+///
+/// # Safety
+/// `handle` must be NULL or a live [`hako_shm_open`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn hako_shm_destroy_memory(
+    handle: *mut HakoShmHandle,
+    id: i32,
+) -> bool {
+    let Some(regions) = handle_regions(handle) else {
+        return false;
+    };
+    let mut regions = lock_slot(regions);
     match regions.remove(&id) {
-        Some(mut shmem) => shmem.destroy_memory(id).is_ok(),
+        Some(shmem) => {
+            // C++ parity: unmap (drop) + `sem::flock::destroy(sem_id)`; the
+            // backing file is intentionally left in place.
+            hako_sem_flock::destroy(shmem.sem_id());
+            drop(shmem);
+            true
+        }
         None => false,
     }
+}
+
+/// Semaphore id of the region registered for `id` on this handle, or -1
+/// when unmapped. Mirrors C++ `shmp_->get_semid(id)`.
+///
+/// # Safety
+/// `handle` must be NULL or a live [`hako_shm_open`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn hako_shm_get_semid(handle: *mut HakoShmHandle, id: i32) -> i32 {
+    let Some(regions) = handle_regions(handle) else {
+        return -1;
+    };
+    let regions = lock_slot(regions);
+    match regions.get(&id) {
+        Some(shmem) => shmem.sem_id(),
+        None => -1,
+    }
+}
+
+// ============================================================================
+// sem::flock (master lock) FFI surface
+// ============================================================================
+
+/// Outcome codes returned by [`hako_sem_flock_master_lock`] /
+/// [`hako_sem_flock_master_unlock`]. The C++ shim maps these onto the C++
+/// exception contract (`MasterLockStateError` on `HEALTH_FAILURE`,
+/// `HakoFlockWaitError` on `WAIT_TIMEOUT` / `WAIT_INTERRUPTED`).
+pub const HAKO_MASTER_LOCK_ACQUIRED: i32 = 0;
+/// Bounded file-lock wait elapsed (throw `HakoFlockWaitError::Timeout`).
+pub const HAKO_MASTER_LOCK_WAIT_TIMEOUT: i32 = 1;
+/// Wait interrupted via an active wait scope (throw `HakoFlockWaitError::Interrupted`).
+pub const HAKO_MASTER_LOCK_WAIT_INTERRUPTED: i32 = 2;
+/// Lock health was not OK (throw `MasterLockStateError`); `out` describes it.
+pub const HAKO_MASTER_LOCK_HEALTH_FAILURE: i32 = 3;
+
+/// Flat `repr(C)` form of [`MasterLockInspection`] for the C++ boundary.
+/// Mirrors the C++ `MasterLockInspection` struct minus the `std::string`
+/// (flattened into a fixed buffer).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HakoMasterLockInspection {
+    /// `MasterLockHealth` discriminant (0=OK, 1=ABORT, 2=UNKNOWN).
+    pub health: i32,
+    /// `MasterLockState` discriminant (0..3).
+    pub state: i32,
+    /// Raw master semaphore counter (1 = unlocked, 0 = locked).
+    pub counter: i32,
+    /// Owner pid (0 when unknown).
+    pub owner_pid: i64,
+    /// Owner start token (0 when unknown).
+    pub owner_start_token: u64,
+    /// Lock generation counter.
+    pub generation: u64,
+    /// `MasterLockUnknownCause` discriminant (0..6).
+    pub unknown_cause: i32,
+    /// Human-readable reason, NUL-terminated.
+    pub reason: [std::ffi::c_char; 256],
+}
+
+fn fill_inspection(out: *mut HakoMasterLockInspection, value: &MasterLockInspection) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: FFI contract — `out` is NULL or a writable
+    // `HakoMasterLockInspection`.
+    unsafe {
+        let reason = &mut (*out).reason;
+        for slot in reason.iter_mut() {
+            *slot = 0;
+        }
+        let bytes = value.reason.as_bytes();
+        let n = bytes.len().min(reason.len() - 1);
+        for (dst, src) in reason.iter_mut().zip(bytes[..n].iter().copied()) {
+            *dst = src as std::ffi::c_char;
+        }
+        reason[n] = 0;
+        (*out).health = value.health as i32;
+        (*out).state = value.state as i32;
+        (*out).counter = value.counter;
+        (*out).owner_pid = value.owner_pid;
+        (*out).owner_start_token = value.owner_start_token;
+        (*out).generation = value.generation;
+        (*out).unknown_cause = value.unknown_cause as i32;
+    }
+}
+
+fn outcome_code(attempt: &hako_sem_flock::MasterLockAttempt) -> i32 {
+    match attempt.outcome {
+        MasterLockOutcome::Acquired => HAKO_MASTER_LOCK_ACQUIRED,
+        MasterLockOutcome::WaitTimeout => HAKO_MASTER_LOCK_WAIT_TIMEOUT,
+        MasterLockOutcome::WaitInterrupted => HAKO_MASTER_LOCK_WAIT_INTERRUPTED,
+        MasterLockOutcome::HealthFailure => HAKO_MASTER_LOCK_HEALTH_FAILURE,
+    }
+}
+
+/// Create/open the process flock. Mirrors C++ `sem::flock::create(key)`;
+/// returns `key` on success, -1 on failure.
+#[no_mangle]
+pub extern "C" fn hako_sem_flock_create(key: i32) -> i32 {
+    hako_sem_flock::create(key)
+}
+
+/// Close the process flock handle (the backing file is left on disk).
+/// Mirrors C++ `sem::flock::destroy(sem_id)`.
+#[no_mangle]
+pub extern "C" fn hako_sem_flock_destroy(sem_id: i32) {
+    hako_sem_flock::destroy(sem_id);
+}
+
+/// Acquire the master lock without raising. Mirrors C++ `master_lock(sem_id)`
+/// but returns [`HAKO_MASTER_LOCK_ACQUIRED`] or a failure code instead of
+/// throwing; on `HEALTH_FAILURE`, `out` receives the failing inspection.
+///
+/// # Safety
+/// `out` must be NULL or a writable [`HakoMasterLockInspection`].
+#[no_mangle]
+pub unsafe extern "C" fn hako_sem_flock_master_lock(
+    sem_id: i32,
+    out: *mut HakoMasterLockInspection,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: FFI contract — `out` is writable.
+        unsafe { std::ptr::write(out, std::mem::zeroed()) };
+    }
+    let attempt = hako_sem_flock::master_lock_core(sem_id);
+    let code = outcome_code(&attempt);
+    if let Some(inspection) = &attempt.inspection {
+        fill_inspection(out, inspection);
+    }
+    code
+}
+
+/// Release the master lock without raising. Mirrors C++ `master_unlock(sem_id)`;
+/// same return contract as [`hako_sem_flock_master_lock`].
+///
+/// # Safety
+/// `out` must be NULL or a writable [`HakoMasterLockInspection`].
+#[no_mangle]
+pub unsafe extern "C" fn hako_sem_flock_master_unlock(
+    sem_id: i32,
+    out: *mut HakoMasterLockInspection,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: FFI contract — `out` is writable.
+        unsafe { std::ptr::write(out, std::mem::zeroed()) };
+    }
+    let attempt = hako_sem_flock::master_unlock_core(sem_id);
+    let code = outcome_code(&attempt);
+    if let Some(inspection) = &attempt.inspection {
+        fill_inspection(out, inspection);
+    }
+    code
+}
+
+/// Inspect the master lock without taking it. Mirrors C++
+/// `inspect_master_lock(timeout_ms, force_wait)`; `out` receives the flat
+/// snapshot (zeroed when `out` is NULL).
+///
+/// # Safety
+/// `out` must be NULL or a writable [`HakoMasterLockInspection`].
+#[no_mangle]
+pub unsafe extern "C" fn hako_sem_flock_inspect(
+    timeout_ms: u32,
+    force_wait: bool,
+    out: *mut HakoMasterLockInspection,
+) {
+    if !out.is_null() {
+        // SAFETY: FFI contract — `out` is writable.
+        unsafe { std::ptr::write(out, std::mem::zeroed()) };
+    }
+    let value = hako_sem_flock::inspect_master_lock(timeout_ms, force_wait);
+    fill_inspection(out, &value);
+}
+
+/// `MasterLockHealth` name ("OK" / "ABORT" / "UNKNOWN"). Mirrors C++
+/// `master_lock_health_name`. The returned pointer is a static string.
+#[no_mangle]
+pub extern "C" fn hako_sem_flock_health_name(health: i32) -> *const c_char {
+    let name = match health {
+        0 => c"OK",
+        1 => c"ABORT",
+        _ => c"UNKNOWN",
+    };
+    name.as_ptr()
+}
+
+/// `MasterLockState` name. Mirrors C++ `master_lock_state_name`. The returned
+/// pointer is a static string.
+#[no_mangle]
+pub extern "C" fn hako_sem_flock_state_name(state: i32) -> *const c_char {
+    let name = match state {
+        0 => c"UNLOCKED",
+        1 => c"ACQUIRING",
+        2 => c"LOCKED",
+        3 => c"RELEASING",
+        _ => c"INVALID",
+    };
+    name.as_ptr()
+}
+
+/// `MasterLockUnknownCause` name. Mirrors C++
+/// `master_lock_unknown_cause_name`. The returned pointer is a static string.
+#[no_mangle]
+pub extern "C" fn hako_sem_flock_unknown_cause_name(cause: i32) -> *const c_char {
+    let name = match cause {
+        0 => c"NONE",
+        1 => c"IDENTITY",
+        2 => c"FORMAT",
+        3 => c"CORRUPT",
+        4 => c"UNSUPPORTED",
+        5 => c"CONTENTION",
+        _ => c"SYSTEM",
+    };
+    name.as_ptr()
+}
+
+// ============================================================================
+// hako_flock_* (OS file-lock handle) FFI surface
+// ============================================================================
+
+/// Outcome codes for [`hako_flock_acquire`].
+pub const HAKO_FLOCK_ACQUIRED: i32 = 0;
+/// System-level acquisition failure.
+pub const HAKO_FLOCK_SYSTEM_ERROR: i32 = -1;
+/// Bounded wait elapsed while acquiring.
+pub const HAKO_FLOCK_WAIT_TIMEOUT: i32 = -2;
+/// Wait interrupted while acquiring.
+pub const HAKO_FLOCK_WAIT_INTERRUPTED: i32 = -3;
+
+/// Opaque handle type alias for the C declarations
+/// (`typedef HakoFlockObjectType hako_flock_handle;`).
+pub type HakoFlockHandle = std::ffi::c_void;
+
+fn flock_handle(handle: *mut HakoFlockHandle) -> Option<&'static mut crate::hako::utils::hako_share::r#impl::hako_flock::HakoFlockObject> {
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: FFI contract — the pointer was produced by
+    // `hako_flock_create`/`hako_flock_open` and not yet destroyed.
+    Some(unsafe { &mut *(handle as *mut crate::hako::utils::hako_share::r#impl::hako_flock::HakoFlockObject) })
+}
+
+/// Create (or open when it exists) a POSIX file-lock handle. Mirrors C++
+/// `hako_flock_create(filepath, create_size)`; `create_size == 0` selects the
+/// C++ default (`sizeof(int) * HAKO_CONFIG_MAX_SEM`). Returns NULL on failure.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_create(
+    path: *const c_char,
+    create_size: u64,
+) -> *mut HakoFlockHandle {
+    // SAFETY: FFI contract — `path` is a valid C string.
+    let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    use crate::hako::utils::hako_share::r#impl::hako_flock;
+    let object = if create_size == 0 {
+        hako_flock::create(path)
+    } else {
+        hako_flock::create_with_size(path, create_size as usize)
+    };
+    match object {
+        Some(object) => Box::leak(Box::new(object)) as *mut _ as *mut HakoFlockHandle,
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Open an existing file-lock handle. Mirrors C++ `hako_flock_open(filepath)`.
+/// Returns NULL when the file cannot be opened.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_open(path: *const c_char) -> *mut HakoFlockHandle {
+    // SAFETY: FFI contract — `path` is a valid C string.
+    let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    use crate::hako::utils::hako_share::r#impl::hako_flock;
+    match hako_flock::open(path) {
+        Some(object) => Box::leak(Box::new(object)) as *mut _ as *mut HakoFlockHandle,
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Acquire the OS file lock (nesting-aware). Mirrors C++
+/// `hako_flock_acquire(handle)`; returns [`HAKO_FLOCK_ACQUIRED`] or a
+/// negative outcome instead of throwing.
+///
+/// # Safety
+/// `handle` must be a live handle from [`hako_flock_create`] /
+/// [`hako_flock_open`].
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_acquire(handle: *mut HakoFlockHandle) -> i32 {
+    let Some(object) = flock_handle(handle) else {
+        return HAKO_FLOCK_SYSTEM_ERROR;
+    };
+    match object.acquire() {
+        Ok(()) => HAKO_FLOCK_ACQUIRED,
+        Err(err) => match err.error_type() {
+            crate::hako::utils::hako_share::r#impl::hako_flock_wait::HakoFlockWaitErrorType::Timeout => {
+                HAKO_FLOCK_WAIT_TIMEOUT
+            }
+            crate::hako::utils::hako_share::r#impl::hako_flock_wait::HakoFlockWaitErrorType::Interrupted => {
+                HAKO_FLOCK_WAIT_INTERRUPTED
+            }
+            crate::hako::utils::hako_share::r#impl::hako_flock_wait::HakoFlockWaitErrorType::SystemError => {
+                HAKO_FLOCK_SYSTEM_ERROR
+            }
+        },
+    }
+}
+
+/// Try to acquire without blocking. Mirrors C++ `hako_flock_try_acquire`:
+/// `0` acquired, `1` busy, `-1` system error.
+///
+/// # Safety
+/// `handle` must be a live handle from [`hako_flock_create`] /
+/// [`hako_flock_open`].
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_try_acquire(handle: *mut HakoFlockHandle) -> i32 {
+    let Some(object) = flock_handle(handle) else {
+        return -1;
+    };
+    object.try_acquire_status()
+}
+
+/// Release a nested acquisition. Mirrors C++ `hako_flock_release(handle)`.
+///
+/// # Safety
+/// `handle` must be a live handle from [`hako_flock_create`] /
+/// [`hako_flock_open`].
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_release(handle: *mut HakoFlockHandle) {
+    if let Some(object) = flock_handle(handle) {
+        object.release();
+    }
+}
+
+/// Backing-file size in bytes (0 for an invalid handle). Mirrors C++
+/// `hako_flock_size(handle)`.
+///
+/// # Safety
+/// `handle` must be a live handle from [`hako_flock_create`] /
+/// [`hako_flock_open`].
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_size(handle: *mut HakoFlockHandle) -> u64 {
+    match flock_handle(handle) {
+        Some(object) => object.size() as u64,
+        None => 0,
+    }
+}
+
+/// Release the handle (closing the fd releases any held OS lock). Mirrors C++
+/// `hako_flock_destroy(handle)`. The pointer becomes invalid.
+///
+/// # Safety
+/// `handle` must be NULL or a live handle with no other users; double-close
+/// is undefined.
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_destroy(handle: *mut HakoFlockHandle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: FFI contract — the handle is live and not used afterwards.
+    drop(unsafe {
+        Box::from_raw(handle as *mut crate::hako::utils::hako_share::r#impl::hako_flock::HakoFlockObject)
+    });
+}
+
+// ============================================================================
+// Bounded file-lock wait scope FFI
+// ============================================================================
+
+/// Enable a bounded file-lock wait on the calling thread for the duration of
+/// a C++ `HakoFlockWaitScope`. `interrupted` is a non-owning pointer to a
+/// caller-owned counter (C `volatile sig_atomic_t*`, NULL = none) that must
+/// outlive the scope. Matches the nested RAII behaviour of the C++ scope.
+///
+/// # Safety
+/// `interrupted` must be NULL or point to an `int` valid until the matching
+/// [`hako_flock_wait_scope_pop`] call on the same thread.
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_wait_scope_push(timeout_ms: u32, interrupted: *mut i32) {
+    hako_flock_wait::hako_flock_wait_push(timeout_ms, interrupted);
+}
+
+/// Restore the wait state saved by the matching push. Unmatched pops are no-ops.
+#[no_mangle]
+pub extern "C" fn hako_flock_wait_scope_pop() {
+    hako_flock_wait::hako_flock_wait_pop();
 }
 
 #[cfg(test)]
@@ -760,26 +1277,187 @@ mod tests {
         let id = unique_id() + 7;
         let size = 4096usize;
 
-        // SAFETY: NULL shm_type is allowed (defaults to "mmap").
-        assert!(unsafe { hako_shm_create_memory(std::ptr::null(), id, size) });
+        let handle = hako_shm_open();
+        assert!(!handle.is_null());
+
+        // SAFETY: handle is live, NULL shm_type defaults to "mmap".
+        assert!(unsafe { hako_shm_create_memory(handle, std::ptr::null(), id, size) });
         // SAFETY: as above.
-        let p1 = unsafe { hako_shm_load_memory(std::ptr::null(), id, size) };
+        let p1 = unsafe { hako_shm_load_memory(handle, std::ptr::null(), id, size) };
         assert!(!p1.is_null());
         // The payload is writable and visible through a second mapping.
         // SAFETY: p1 points at `size` bytes of the mapped payload.
         unsafe { std::ptr::write_bytes(p1, 0xAB, size) };
+        // Re-loading on the same handle reuses the existing mapping (C++
+        // `load_memory` key shortcut): the pointer is stable.
         // SAFETY: as above.
-        let p2 = unsafe { hako_shm_load_memory(std::ptr::null(), id, size) };
-        assert!(!p2.is_null());
-        // SAFETY: p2 points at the same backing file's payload.
+        let p2 = unsafe { hako_shm_load_memory(handle, std::ptr::null(), id, size) };
+        assert_eq!(p1, p2);
+        // SAFETY: p2 points at the mapped payload.
         assert_eq!(unsafe { *p2 }, 0xAB);
 
-        assert!(hako_shm_destroy_memory(id));
-        // Destroying twice reports false (no region registered).
-        assert!(!hako_shm_destroy_memory(id));
-        // Loading a destroyed (truncated) segment fails cleanly.
+        // The region's semaphore exists (create stamps it).
         // SAFETY: as above.
-        assert!(unsafe { hako_shm_load_memory(std::ptr::null(), id, size) }.is_null());
+        assert_ne!(unsafe { hako_shm_get_semid(handle, id) }, -1);
+
+        // Lock/unlock round-trip through the handle (flock-based master lock).
+        // SAFETY: as above.
+        assert_eq!(unsafe { hako_shm_lock_memory(handle, id) }, p1);
+        // SAFETY: as above.
+        unsafe { hako_shm_unlock_memory(handle, id) };
+
+        assert!(unsafe { hako_shm_destroy_memory(handle, id) });
+        // Destroying twice reports false (no region registered on this handle).
+        assert!(unsafe { !hako_shm_destroy_memory(handle, id) });
+        // C++ parity: destroy unmaps but leaves the backing file on disk, so
+        // a fresh load succeeds again.
+        // SAFETY: as above.
+        assert!(!unsafe { hako_shm_load_memory(handle, std::ptr::null(), id, size) }.is_null());
+
+        // SAFETY: handle is live and unused afterwards.
+        unsafe { hako_shm_close(handle) };
+    }
+
+    /// Two handles must not interfere: the C++ pro layer gives every owner
+    /// (`HakoProData`, `HakoPduData`, …) its own `shared_ptr` backend with a
+    /// per-object region map, so destroying a region on one handle leaves the
+    /// other handle's mapping (and live payload pointer) intact.
+    #[test]
+    fn region_handles_are_isolated() {
+        let _serial = master_test_lock();
+        let _cfg = TestConfig::new();
+        let id = unique_id() + 11;
+        let size = 1024usize;
+
+        let a = hako_shm_open();
+        let b = hako_shm_open();
+        // SAFETY: handles are live.
+        assert!(unsafe { hako_shm_create_memory(a, std::ptr::null(), id, size) });
+        // SAFETY: as above.
+        let pa = unsafe { hako_shm_load_memory(a, std::ptr::null(), id, size) };
+        assert!(!pa.is_null());
+        unsafe { std::ptr::write_bytes(pa, 0xCD, size) };
+
+        // B attaches to the same backing file independently.
+        // SAFETY: as above.
+        let pb = unsafe { hako_shm_load_memory(b, std::ptr::null(), id, size) };
+        assert!(!pb.is_null());
+        assert_ne!(pa, pb, "independent handles map independently");
+        // SAFETY: pb points at the shared backing file's payload.
+        assert_eq!(unsafe { *pb }, 0xCD);
+
+        // Destroying on A must not evict B's entry.
+        assert!(unsafe { hako_shm_destroy_memory(a, id) });
+        // SAFETY: as above.
+        assert_ne!(unsafe { hako_shm_get_semid(b, id) }, -1, "B keeps its mapping");
+        // B's payload pointer is still valid and readable.
+        // SAFETY: pb is still mapped through B.
+        assert_eq!(unsafe { *pb }, 0xCD);
+        // B can destroy its own entry.
+        assert!(unsafe { hako_shm_destroy_memory(b, id) });
+
+        // SAFETY: handles are live and unused afterwards.
+        unsafe {
+            hako_shm_close(a);
+            hako_shm_close(b);
+        }
+    }
+
+    #[test]
+    fn master_lock_ffi_acquire_release() {
+        let _serial = master_test_lock();
+        let _cfg = TestConfig::new();
+
+        // Create the flock via the FFI, mirroring the C++ recovery tests.
+        assert_eq!(hako_sem_flock_create(0x00FF), 0x00FF);
+
+        let mut out = std::mem::MaybeUninit::<HakoMasterLockInspection>::zeroed();
+        // SAFETY: out is a writable inspection struct.
+        let code = unsafe { hako_sem_flock_master_lock(0x00FF, out.as_mut_ptr()) };
+        assert_eq!(code, HAKO_MASTER_LOCK_ACQUIRED);
+
+        // While held, inspection reports the lock as Locked with this pid.
+        // SAFETY: out is a writable inspection struct.
+        unsafe { hako_sem_flock_inspect(0, false, out.as_mut_ptr()) };
+        // SAFETY: out was initialised by inspect.
+        let value = unsafe { out.assume_init() };
+        assert_eq!(value.health, 0 /* OK */);
+        assert_eq!(value.state, 2 /* LOCKED */);
+        assert_eq!(value.counter, 0);
+        assert_eq!(value.owner_pid, std::process::id() as i64);
+
+        // SAFETY: out is a writable inspection struct.
+        let code = unsafe { hako_sem_flock_master_unlock(0x00FF, out.as_mut_ptr()) };
+        assert_eq!(code, HAKO_MASTER_LOCK_ACQUIRED);
+
+        hako_sem_flock_destroy(0x00FF);
+    }
+
+    #[test]
+    fn flock_handle_ffi_roundtrip() {
+        let _serial = master_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pro.lock");
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+
+        // SAFETY: c_path is a valid C string.
+        let handle = unsafe { hako_flock_create(c_path.as_ptr(), 0) };
+        assert!(!handle.is_null());
+        // Default size: sizeof(int) * HAKO_CONFIG_MAX_SEM.
+        // SAFETY: handle is live.
+        assert!(unsafe { hako_flock_size(handle) } > 0);
+        // SAFETY: handle is live.
+        assert_eq!(unsafe { hako_flock_acquire(handle) }, HAKO_FLOCK_ACQUIRED);
+        // SAFETY: handle is live.
+        unsafe { hako_flock_release(handle) };
+        // SAFETY: handle is live and unused afterwards.
+        unsafe { hako_flock_destroy(handle) };
+
+        // Re-open the existing file.
+        // SAFETY: c_path is a valid C string, file exists.
+        let handle = unsafe { hako_flock_open(c_path.as_ptr()) };
+        assert!(!handle.is_null());
+        // SAFETY: handle is live.
+        assert_eq!(unsafe { hako_flock_try_acquire(handle) }, 0);
+        // SAFETY: handle is live and unused afterwards.
+        unsafe { hako_flock_destroy(handle) };
+
+        // Opening a missing file fails cleanly.
+        let missing = CString::new(dir.path().join("missing.lock").to_str().unwrap()).unwrap();
+        // SAFETY: valid C string.
+        assert!(unsafe { hako_flock_open(missing.as_ptr()) }.is_null());
+    }
+
+    #[test]
+    fn wait_scope_push_pop_bounds_lock() {
+        let _serial = master_test_lock();
+        let _cfg = TestConfig::new();
+        assert_eq!(hako_sem_flock_create(0x00FF), 0x00FF);
+
+        // Hold the master lock, then bound-wait on it from the same thread.
+        // The logical master lock is not re-entrant, so the loop can only
+        // end via the pushed scope's timeout — deterministically.
+        let mut out = std::mem::MaybeUninit::<HakoMasterLockInspection>::zeroed();
+        // SAFETY: out is writable.
+        assert_eq!(unsafe { hako_sem_flock_master_lock(0x00FF, std::ptr::null_mut()) }, HAKO_MASTER_LOCK_ACQUIRED);
+
+        let interrupted = 0i32;
+        // SAFETY: interrupted outlives the pushed scope and nothing writes
+        // through it; the scope is popped before this block ends.
+        unsafe {
+            hako_flock_wait_scope_push(
+                50,
+                &interrupted as *const i32 as *mut i32,
+            );
+            let code = hako_sem_flock_master_lock(0x00FF, out.as_mut_ptr());
+            hako_flock_wait_scope_pop();
+            assert_eq!(code, HAKO_MASTER_LOCK_WAIT_TIMEOUT);
+            hako_sem_flock_master_unlock(0x00FF, std::ptr::null_mut());
+        }
+        // After pop, waits are unbounded again (default state restored).
+        assert!(!hako_flock_wait::hako_flock_wait_is_enabled());
+
+        hako_sem_flock_destroy(0x00FF);
     }
 
     #[test]
