@@ -1042,13 +1042,37 @@ pub fn inspect_master_lock(timeout_ms: u32, force_wait: bool) -> MasterLockInspe
     let mut guard = flock_guard();
     let flock = guard.as_mut().expect("flock loaded");
     if force_wait {
-        crate::hako::utils::hako_share::r#impl::hako_flock_wait::HakoFlockWaitScope::new(
-            crate::hako::utils::hako_share::r#impl::hako_flock_wait::HakoFlockWaitOptions {
-                timeout_ms,
-                interrupted: None,
-            },
-        );
-        flock.acquire().unwrap();
+        // The scope must stay alive across the acquire so the bounded wait
+        // timeout is honoured; dropping it immediately would block forever.
+        let _wait_scope =
+            crate::hako::utils::hako_share::r#impl::hako_flock_wait::HakoFlockWaitScope::new(
+                crate::hako::utils::hako_share::r#impl::hako_flock_wait::HakoFlockWaitOptions {
+                    timeout_ms,
+                    interrupted: None,
+                },
+            );
+        if let Err(err) = flock.acquire() {
+            // Mirrors the C++ catch: a bounded wait that elapsed reports
+            // Contention; a system failure reports System. The OS lock is
+            // not held here, so no release is needed.
+            let unknown_cause = if err.error_type()
+                == crate::hako::utils::hako_share::r#impl::hako_flock_wait::HakoFlockWaitErrorType::SystemError
+            {
+                MasterLockUnknownCause::System
+            } else {
+                MasterLockUnknownCause::Contention
+            };
+            return MasterLockInspection {
+                counter: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                state: MasterLockState::Unlocked,
+                health: MasterLockHealth::Unknown,
+                unknown_cause,
+                reason: err.to_string(),
+            };
+        }
     } else {
         let lock_result = flock.try_acquire_status();
         if lock_result != 0 {
