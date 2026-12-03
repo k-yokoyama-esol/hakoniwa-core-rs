@@ -763,6 +763,25 @@ pub unsafe extern "C" fn hako_shm_get_semid(handle: *mut HakoShmHandle, id: i32)
     }
 }
 
+/// Payload pointer of the region registered for `id` on this handle without
+/// (re)mapping or locking, or NULL when unmapped. Lets the C++ shim compose
+/// `lock_memory` from the outcome-returning `hako_sem_flock_master_lock`
+/// (exception contract stays in C++) plus this pointer read.
+///
+/// # Safety
+/// `handle` must be NULL or a live [`hako_shm_open`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn hako_shm_payload_ptr(handle: *mut HakoShmHandle, id: i32) -> *mut u8 {
+    let Some(regions) = handle_regions(handle) else {
+        return std::ptr::null_mut();
+    };
+    let regions = lock_slot(regions);
+    match regions.get(&id) {
+        Some(shmem) => shmem.payload_ptr(),
+        None => std::ptr::null_mut(),
+    }
+}
+
 // ============================================================================
 // sem::flock (master lock) FFI surface
 // ============================================================================
