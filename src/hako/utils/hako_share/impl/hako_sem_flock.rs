@@ -36,7 +36,7 @@ use crate::hako::utils::hako_share::r#impl::hako_flock::{
     create_with_size as hako_flock_create_with_size, open as hako_flock_open, HakoFlockObject,
 };
 use crate::hako::utils::hako_share::r#impl::hako_flock_wait::{
-    hako_flock_wait_checkpoint, hako_flock_wait_now_ms,
+    hako_flock_wait_checkpoint, hako_flock_wait_now_ms, HakoFlockWaitErrorType,
 };
 use crate::hako::utils::hako_share::r#impl::hako_master_lock_helpers::{
     MasterLockHealth, MasterLockState, MasterLockUnknownCause,
@@ -150,6 +150,34 @@ pub struct MasterLockInspection {
     pub unknown_cause: MasterLockUnknownCause,
     /// A human-readable reason for the current state.
     pub reason: String,
+}
+
+/// Outcome of a master-lock acquire/release attempt at the FFI boundary.
+///
+/// The C++ pro layer (`hako::utils::sem::flock`) expects `master_lock`/
+/// `master_unlock` to *raise* a C++ exception on failure — `MasterLockStateError`
+/// for a health failure, `HakoFlockWaitError` for a bounded-wait timeout
+/// or interruption — rather than aborting the process. The Rust core therefore
+/// returns this structured outcome instead of aborting; the aborting public
+/// wrappers preserve the Rust controllers' fail-stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MasterLockOutcome {
+    /// The lock was acquired (or released) successfully.
+    Acquired,
+    /// A bounded file-lock wait elapsed while waiting for the master lock.
+    WaitTimeout,
+    /// The bounded file-lock wait was interrupted by an external signal flag.
+    WaitInterrupted,
+    /// The lock's health was not `Ok`; [`MasterLockAttempt::inspection`] carries
+    /// the failing [`MasterLockInspection`].
+    HealthFailure,
+}
+
+/// Result of a master-lock attempt: the outcome plus, on a health failure,
+/// the inspection that explains it.
+pub struct MasterLockAttempt {
+    pub outcome: MasterLockOutcome,
+    pub inspection: Option<MasterLockInspection>,
 }
 
 // ============================================================================
@@ -665,31 +693,55 @@ pub fn asset_up(sem_id: i32, asset_id: i32) {
 
 /// Acquire the master lock, retrying until the bounded wait elapses.
 ///
-/// Mirrors the C++ `master_lock(int32_t sem_id)`. Panics via
-/// [`hako_flock_throw`] on a health failure.
+/// Public wrapper preserving the Rust controllers' fail-stop: a health
+/// failure aborts (via [`throw_lock_health`]), while a bounded-wait timeout
+/// or interruption returns gracefully — exactly the previous behaviour. The
+/// structured [`master_lock_core`] result is what the FFI boundary consumes
+/// to raise the C++ `MasterLockStateError` / `HakoFlockWaitError`.
 #[allow(non_snake_case)]
 pub fn master_lock(sem_id: i32) {
+    hako_assert!(sem_id >= 0);
+    let attempt = master_lock_core(sem_id);
+    if attempt.outcome == MasterLockOutcome::HealthFailure {
+        // The inspection is always present on a health failure.
+        throw_lock_health(attempt.inspection.as_ref().unwrap());
+    }
+    // Acquired / WaitTimeout / WaitInterrupted: return, matching the
+    // Rust controllers' historical graceful bail-out.
+}
+
+#[doc(hidden)]
+pub fn master_lock_core(sem_id: i32) -> MasterLockAttempt {
     hako_assert!(sem_id >= 0);
     let owner = match HakoProcessIdentity::current() {
         Ok(id) => id,
         Err(_) => {
-            throw_lock_health(&MasterLockInspection {
-                counter: 0,
-                owner_pid: 0,
-                owner_start_token: 0,
-                generation: 0,
-                state: MasterLockState::Unlocked,
-                health: MasterLockHealth::Unknown,
-                unknown_cause: MasterLockUnknownCause::Identity,
-                reason: "current process identity cannot be determined".to_string(),
-            });
+            return MasterLockAttempt {
+                outcome: MasterLockOutcome::HealthFailure,
+                inspection: Some(MasterLockInspection {
+                    counter: 0,
+                    owner_pid: 0,
+                    owner_start_token: 0,
+                    generation: 0,
+                    state: MasterLockState::Unlocked,
+                    health: MasterLockHealth::Unknown,
+                    unknown_cause: MasterLockUnknownCause::Identity,
+                    reason: "current process identity cannot be determined".to_string(),
+                }),
+            };
         }
     };
     let started_at_ms = hako_flock_wait_now_ms();
     loop {
-        if let Err(_err) = hako_flock_wait_checkpoint(started_at_ms) {
-            // Bounded wait elapsed — bail out gracefully.
-            return;
+        if let Err(err) = hako_flock_wait_checkpoint(started_at_ms) {
+            // Bounded wait elapsed (or was interrupted) — report the outcome.
+            return MasterLockAttempt {
+                outcome: match err.error_type() {
+                    HakoFlockWaitErrorType::Interrupted => MasterLockOutcome::WaitInterrupted,
+                    _ => MasterLockOutcome::WaitTimeout,
+                },
+                inspection: None,
+            };
         }
         let mut guard = flock_guard();
         let flock = guard.as_mut().expect("flock loaded");
@@ -710,7 +762,10 @@ pub fn master_lock(sem_id: i32) {
                 sleep_20ms();
                 continue;
             }
-            throw_lock_health(&inspection);
+            return MasterLockAttempt {
+                outcome: MasterLockOutcome::HealthFailure,
+                inspection: Some(inspection),
+            };
         }
         if inspection.state == MasterLockState::Unlocked && inspection.counter == 1 {
             let mut metadata = master_lock_metadata {
@@ -726,16 +781,19 @@ pub fn master_lock(sem_id: i32) {
             };
             if !read_metadata(flock, &mut metadata) {
                 flock.release();
-                throw_lock_health(&MasterLockInspection {
-                    counter: 0,
-                    owner_pid: 0,
-                    owner_start_token: 0,
-                    generation: 0,
-                    state: MasterLockState::Unlocked,
-                    health: MasterLockHealth::Unknown,
-                    unknown_cause: MasterLockUnknownCause::Corrupt,
-                    reason: "master lock metadata disappeared during acquisition".to_string(),
-                });
+                return MasterLockAttempt {
+                    outcome: MasterLockOutcome::HealthFailure,
+                    inspection: Some(MasterLockInspection {
+                        counter: 0,
+                        owner_pid: 0,
+                        owner_start_token: 0,
+                        generation: 0,
+                        state: MasterLockState::Unlocked,
+                        health: MasterLockHealth::Unknown,
+                        unknown_cause: MasterLockUnknownCause::Corrupt,
+                        reason: "master lock metadata disappeared during acquisition".to_string(),
+                    }),
+                };
             }
             metadata.state = MasterLockState::Acquiring as u32;
             metadata.owner_pid = owner.pid;
@@ -743,47 +801,59 @@ pub fn master_lock(sem_id: i32) {
             metadata.generation += 1;
             if !write_metadata(flock, &mut metadata) {
                 flock.release();
-                throw_lock_health(&MasterLockInspection {
-                    counter: 0,
-                    owner_pid: 0,
-                    owner_start_token: 0,
-                    generation: 0,
-                    state: MasterLockState::Unlocked,
-                    health: MasterLockHealth::Unknown,
-                    unknown_cause: MasterLockUnknownCause::System,
-                    reason: "failed to record master lock acquisition".to_string(),
-                });
+                return MasterLockAttempt {
+                    outcome: MasterLockOutcome::HealthFailure,
+                    inspection: Some(MasterLockInspection {
+                        counter: 0,
+                        owner_pid: 0,
+                        owner_start_token: 0,
+                        generation: 0,
+                        state: MasterLockState::Unlocked,
+                        health: MasterLockHealth::Unknown,
+                        unknown_cause: MasterLockUnknownCause::System,
+                        reason: "failed to record master lock acquisition".to_string(),
+                    }),
+                };
             }
             let locked_counter: i32 = 0;
             if !flock.write_bytes(0, &locked_counter.to_ne_bytes()) {
                 flock.release();
-                throw_lock_health(&MasterLockInspection {
-                    counter: 0,
-                    owner_pid: owner.pid,
-                    owner_start_token: owner.start_token,
-                    generation: metadata.generation,
-                    state: MasterLockState::Unlocked,
-                    health: MasterLockHealth::Abort,
-                    unknown_cause: MasterLockUnknownCause::Corrupt,
-                    reason: "master lock counter acquisition failed".to_string(),
-                });
+                return MasterLockAttempt {
+                    outcome: MasterLockOutcome::HealthFailure,
+                    inspection: Some(MasterLockInspection {
+                        counter: 0,
+                        owner_pid: owner.pid,
+                        owner_start_token: owner.start_token,
+                        generation: metadata.generation,
+                        state: MasterLockState::Unlocked,
+                        health: MasterLockHealth::Abort,
+                        unknown_cause: MasterLockUnknownCause::Corrupt,
+                        reason: "master lock counter acquisition failed".to_string(),
+                    }),
+                };
             }
             metadata.state = MasterLockState::Locked as u32;
             if !write_metadata(flock, &mut metadata) {
                 flock.release();
-                throw_lock_health(&MasterLockInspection {
-                    counter: 0,
-                    owner_pid: owner.pid,
-                    owner_start_token: owner.start_token,
-                    generation: metadata.generation,
-                    state: MasterLockState::Unlocked,
-                    health: MasterLockHealth::Abort,
-                    unknown_cause: MasterLockUnknownCause::Corrupt,
-                    reason: "master lock acquisition metadata was not committed".to_string(),
-                });
+                return MasterLockAttempt {
+                    outcome: MasterLockOutcome::HealthFailure,
+                    inspection: Some(MasterLockInspection {
+                        counter: 0,
+                        owner_pid: owner.pid,
+                        owner_start_token: owner.start_token,
+                        generation: metadata.generation,
+                        state: MasterLockState::Unlocked,
+                        health: MasterLockHealth::Abort,
+                        unknown_cause: MasterLockUnknownCause::Corrupt,
+                        reason: "master lock acquisition metadata was not committed".to_string(),
+                    }),
+                };
             }
             flock.release();
-            return;
+            return MasterLockAttempt {
+                outcome: MasterLockOutcome::Acquired,
+                inspection: None,
+            };
         }
         flock.release();
         // Never sleep while holding the process-wide handle mutex (see above):
@@ -796,24 +866,40 @@ pub fn master_lock(sem_id: i32) {
 
 /// Release the master lock.
 ///
-/// Mirrors the C++ `master_unlock(int32_t sem_id)`. Panics via
-/// [`hako_flock_throw`] on a health failure.
+/// Release the master lock.
+///
+/// Mirrors the C++ `master_unlock(int32_t sem_id)`. Public wrapper preserving
+/// the Rust controllers' fail-stop: a health failure aborts. The structured
+/// [`master_unlock_core`] result is consumed by the FFI boundary to raise the
+/// C++ `MasterLockStateError`.
 #[allow(non_snake_case)]
 pub fn master_unlock(sem_id: i32) {
+    hako_assert!(sem_id >= 0);
+    let attempt = master_unlock_core(sem_id);
+    if attempt.outcome == MasterLockOutcome::HealthFailure {
+        throw_lock_health(attempt.inspection.as_ref().unwrap());
+    }
+}
+
+#[doc(hidden)]
+pub fn master_unlock_core(sem_id: i32) -> MasterLockAttempt {
     hako_assert!(sem_id >= 0);
     let owner = match HakoProcessIdentity::current() {
         Ok(id) => id,
         Err(_) => {
-            throw_lock_health(&MasterLockInspection {
-                counter: 0,
-                owner_pid: 0,
-                owner_start_token: 0,
-                generation: 0,
-                state: MasterLockState::Unlocked,
-                health: MasterLockHealth::Unknown,
-                unknown_cause: MasterLockUnknownCause::Identity,
-                reason: "current process identity cannot be determined".to_string(),
-            });
+            return MasterLockAttempt {
+                outcome: MasterLockOutcome::HealthFailure,
+                inspection: Some(MasterLockInspection {
+                    counter: 0,
+                    owner_pid: 0,
+                    owner_start_token: 0,
+                    generation: 0,
+                    state: MasterLockState::Unlocked,
+                    health: MasterLockHealth::Unknown,
+                    unknown_cause: MasterLockUnknownCause::Identity,
+                    reason: "current process identity cannot be determined".to_string(),
+                }),
+            };
         }
     };
     let mut guard = flock_guard();
@@ -827,18 +913,24 @@ pub fn master_unlock(sem_id: i32) {
     {
         flock.release();
         if inspection.health == MasterLockHealth::Ok {
-            throw_lock_health(&MasterLockInspection {
-                counter: inspection.counter,
-                owner_pid: inspection.owner_pid,
-                owner_start_token: inspection.owner_start_token,
-                generation: inspection.generation,
-                state: inspection.state,
-                health: MasterLockHealth::Unknown,
-                unknown_cause: MasterLockUnknownCause::Identity,
-                reason: "master unlock attempted by a non-owner process".to_string(),
-            });
+            return MasterLockAttempt {
+                outcome: MasterLockOutcome::HealthFailure,
+                inspection: Some(MasterLockInspection {
+                    counter: inspection.counter,
+                    owner_pid: inspection.owner_pid,
+                    owner_start_token: inspection.owner_start_token,
+                    generation: inspection.generation,
+                    state: inspection.state,
+                    health: MasterLockHealth::Unknown,
+                    unknown_cause: MasterLockUnknownCause::Identity,
+                    reason: "master unlock attempted by a non-owner process".to_string(),
+                }),
+            };
         }
-        throw_lock_health(&inspection);
+        return MasterLockAttempt {
+            outcome: MasterLockOutcome::HealthFailure,
+            inspection: Some(inspection),
+        };
     }
     let mut metadata = master_lock_metadata {
         magic: 0,
@@ -853,62 +945,78 @@ pub fn master_unlock(sem_id: i32) {
     };
     if !read_metadata(flock, &mut metadata) {
         flock.release();
-        throw_lock_health(&MasterLockInspection {
-            counter: 0,
-            owner_pid: 0,
-            owner_start_token: 0,
-            generation: 0,
-            state: MasterLockState::Unlocked,
-            health: MasterLockHealth::Unknown,
-            unknown_cause: MasterLockUnknownCause::Corrupt,
-            reason: "master lock metadata disappeared during release".to_string(),
-        });
+        return MasterLockAttempt {
+            outcome: MasterLockOutcome::HealthFailure,
+            inspection: Some(MasterLockInspection {
+                counter: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                state: MasterLockState::Unlocked,
+                health: MasterLockHealth::Unknown,
+                unknown_cause: MasterLockUnknownCause::Corrupt,
+                reason: "master lock metadata disappeared during release".to_string(),
+            }),
+        };
     }
     metadata.state = MasterLockState::Releasing as u32;
     if !write_metadata(flock, &mut metadata) {
         flock.release();
-        throw_lock_health(&MasterLockInspection {
-            counter: 0,
-            owner_pid: 0,
-            owner_start_token: 0,
-            generation: 0,
-            state: MasterLockState::Unlocked,
-            health: MasterLockHealth::Abort,
-            unknown_cause: MasterLockUnknownCause::Corrupt,
-            reason: "failed to record master lock release".to_string(),
-        });
+        return MasterLockAttempt {
+            outcome: MasterLockOutcome::HealthFailure,
+            inspection: Some(MasterLockInspection {
+                counter: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                state: MasterLockState::Unlocked,
+                health: MasterLockHealth::Abort,
+                unknown_cause: MasterLockUnknownCause::Corrupt,
+                reason: "failed to record master lock release".to_string(),
+            }),
+        };
     }
     let unlocked_counter: i32 = 1;
     if !flock.write_bytes(0, &unlocked_counter.to_ne_bytes()) {
         flock.release();
-        throw_lock_health(&MasterLockInspection {
-            counter: 0,
-            owner_pid: 0,
-            owner_start_token: 0,
-            generation: 0,
-            state: MasterLockState::Unlocked,
-            health: MasterLockHealth::Abort,
-            unknown_cause: MasterLockUnknownCause::Corrupt,
-            reason: "master lock counter release failed".to_string(),
-        });
+        return MasterLockAttempt {
+            outcome: MasterLockOutcome::HealthFailure,
+            inspection: Some(MasterLockInspection {
+                counter: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                state: MasterLockState::Unlocked,
+                health: MasterLockHealth::Abort,
+                unknown_cause: MasterLockUnknownCause::Corrupt,
+                reason: "master lock counter release failed".to_string(),
+            }),
+        };
     }
     metadata.state = MasterLockState::Unlocked as u32;
     metadata.owner_pid = 0;
     metadata.owner_start_token = 0;
     if !write_metadata(flock, &mut metadata) {
         flock.release();
-        throw_lock_health(&MasterLockInspection {
-            counter: 0,
-            owner_pid: 0,
-            owner_start_token: 0,
-            generation: 0,
-            state: MasterLockState::Unlocked,
-            health: MasterLockHealth::Abort,
-            unknown_cause: MasterLockUnknownCause::Corrupt,
-            reason: "master lock release metadata was not committed".to_string(),
-        });
+        return MasterLockAttempt {
+            outcome: MasterLockOutcome::HealthFailure,
+            inspection: Some(MasterLockInspection {
+                counter: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                state: MasterLockState::Unlocked,
+                health: MasterLockHealth::Abort,
+                unknown_cause: MasterLockUnknownCause::Corrupt,
+                reason: "master lock release metadata was not committed".to_string(),
+            }),
+        };
     }
     flock.release();
+    MasterLockAttempt {
+        outcome: MasterLockOutcome::Acquired,
+        inspection: None,
+    }
 }
 
 /// Inspect the current master-lock state.
