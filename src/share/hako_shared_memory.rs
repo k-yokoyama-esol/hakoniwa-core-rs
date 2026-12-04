@@ -8,14 +8,14 @@
 //!
 //! The data path is derived from the `core_mmap_path` config key so the C++
 //! conductor and the Rust FFI backend map the exact same backing file
-//! (`<core_mmap_path>/mmap-0x{id}.bin`), falling back to `./mmap-0x{id}.bin`
-//! when the config is absent. This mirrors
+//! (`<core_mmap_path>/mmap-0x{id}.bin`). There is no working-directory
+//! fallback: when the config is absent the operation fails with an error
+//! instead of writing backing files into the current directory. This mirrors
 //! `hako_shared_memory_mmap.cpp::get_core_filepath`.
 
 use memmap2::MmapMut;
 use std::fs::OpenOptions;
 
-use crate::hako::utils::hako_config_loader::hako_config_load;
 use crate::hako::utils::hako_share::r#impl::hako_sem_flock;
 
 /// Magic marker written into the mmap meta header (matches C++ `HAKO_SHM_MAGIC`).
@@ -42,22 +42,15 @@ pub const SHARED_MEMORY_PAYLOAD_OFFSET: usize = 24;
 /// `HaloSharedMemoryID_2 = 0x101`. The C++ side (see `hako_shared_memory_mmap.cpp`)
 /// writes the files as `mmap-0x{key}.bin` using the id directly as the key with
 /// no further offset, so `mmap-0xff.bin` (ID_0) and `mmap-0x100.bin` (ID_1).
-fn mmap_segment_path(id: i32) -> String {
+fn mmap_segment_path(id: i32) -> Result<String, std::io::Error> {
     let key = id;
-    if let Ok(cfg) = hako_config_load() {
-        if let Some(param) = cfg.param {
-            if let Some(core_mmap_path) =
-                param.get("core_mmap_path").and_then(|v| v.as_str())
-            {
-                return format!(
-                    "{}/mmap-0x{key:x}.bin",
-                    core_mmap_path.trim_end_matches('/'),
-                    key = key as u32,
-                );
-            }
-        }
-    }
-    format!("./mmap-0x{key:x}.bin", key = key as u32)
+    let core_mmap_path = crate::hako::utils::hako_config_loader::core_mmap_path()
+        .map_err(std::io::Error::other)?;
+    Ok(format!(
+        "{}/mmap-0x{key:x}.bin",
+        core_mmap_path,
+        key = key as u32,
+    ))
 }
 
 /// Meta header written to the front of every mmap backing file.
@@ -104,7 +97,7 @@ impl HakoSharedMemory {
     }
 
     pub fn create_memory(&mut self, id: i32, size: usize) -> Result<i32, std::io::Error> {
-        let path = mmap_segment_path(id);
+        let path = mmap_segment_path(id)?;
         self.path = path.clone();
         self.size = size;
 
@@ -148,7 +141,7 @@ impl HakoSharedMemory {
     }
 
     pub fn load_memory(&mut self, id: i32, size: usize) -> Result<*mut u8, std::io::Error> {
-        let path = mmap_segment_path(id);
+        let path = mmap_segment_path(id)?;
         self.path = path.clone();
         self.size = size;
 
@@ -292,10 +285,10 @@ mod tests {
     /// (`0x0100`–`0x0105`), so this test never races a concurrently running
     /// backend test that derives its own path from the same on-disk files.
     ///
-    /// These tests deliberately avoid mutating the process-global
-    /// `HAKO_CONFIG_PATH` env var: the tested mmap backend's `core_filepath`
-    /// reads that same variable, so clobbering it under parallel execution
-    /// produces flaky `MmapOpenFailed` failures.
+    /// These tests install a [`TempCoreConfig`] (holding the crate-wide
+    /// config serialisation lock) so the backing files land in a throwaway
+    /// directory: path resolution has no working-directory fallback, so an
+    /// unconfigured process must fail rather than write into the cwd.
     fn unique_id() -> i32 {
         0x4000 + (std::process::id() % 0x0FFF) as i32
     }
@@ -305,6 +298,7 @@ mod tests {
     #[test]
     fn create_then_load_roundtrip() {
         let _serial = crate::test_support::config_serial_lock();
+        let (_cfg, _dir) = crate::test_support::TempCoreConfig::new();
         let id = unique_id();
         let size = 2048usize;
 
@@ -333,6 +327,7 @@ mod tests {
     #[test]
     fn data_size_mismatch_is_rejected() {
         let _serial = crate::test_support::config_serial_lock();
+        let (_cfg, _dir) = crate::test_support::TempCoreConfig::new();
         let id = unique_id() + 1;
         let mut shmem = HakoSharedMemory::new();
         shmem.create_memory(id, 1024).expect("create_memory");

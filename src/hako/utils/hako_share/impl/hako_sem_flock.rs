@@ -31,7 +31,6 @@ use std::time::Duration;
 
 use crate::config::*;
 use crate::hako_assert;
-use crate::hako::utils::hako_config_loader::hako_config_load;
 use crate::hako::utils::hako_share::r#impl::hako_flock::{
     create_with_size as hako_flock_create_with_size, open as hako_flock_open, HakoFlockObject,
 };
@@ -207,20 +206,15 @@ fn metadata_checksum(metadata: &master_lock_metadata) -> u64 {
 
 /// Resolve the flock file path from the `core_mmap_path` config value.
 ///
-/// Mirrors the C++ `flock_path()`, which reads `core_mmap_path` from the
-/// parsed config and appends `/flock.bin`. Falls back to `./flock` when the
-/// config is unavailable.
-fn flock_path() -> String {
-    let config = match hako_config_load() {
-        Ok(c) => c,
-        Err(_) => return "./flock".to_string(),
-    };
-    let value = match config.param {
-        Some(ref v) => v,
-        None => return "./flock".to_string(),
-    };
-    let core_mmap_path = value["core_mmap_path"].as_str().unwrap_or("./");
-    format!("{}/flock.bin", core_mmap_path.trim_end_matches('/'))
+/// There is no `./flock` working-directory fallback: a missing or invalid
+/// config is a configuration error and must fail the operation (see
+/// [`core_mmap_path`]). Callers surface the `Err` as a fail-stop, a `-1`
+/// return, or an inspection reason, matching their existing error contract.
+///
+/// [`core_mmap_path`]: crate::hako::utils::hako_config_loader::core_mmap_path
+fn flock_path() -> Result<String, String> {
+    let core_mmap_path = crate::hako::utils::hako_config_loader::core_mmap_path()?;
+    Ok(format!("{}/flock.bin", core_mmap_path))
 }
 
 /// The flock handle guarded by [`LOCK_STATE`].
@@ -245,7 +239,10 @@ fn flock_guard() -> std::sync::MutexGuard<'static, Option<HakoFlockObject>> {
     if guard.is_some() {
         return guard;
     }
-    let path = flock_path();
+    let path = match flock_path() {
+        Ok(p) => p,
+        Err(err) => hako_flock_throw(&err),
+    };
     match hako_flock_open(&path) {
         Some(handle) => {
             *guard = Some(handle);
@@ -630,7 +627,13 @@ fn semaphore_up(index: usize) {
 /// Mirrors the C++ `create(int32_t key)`.
 #[allow(non_snake_case)]
 pub fn create(key: i32) -> i32 {
-    let path = flock_path();
+    let path = match flock_path() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("ERROR: hako_sem_flock::create: {}", err);
+            return -1;
+        }
+    };
     {
         let mut guard = LOCK_STATE.lock().unwrap();
         if guard.is_some() {
@@ -1025,7 +1028,21 @@ pub fn master_unlock_core(sem_id: i32) -> MasterLockAttempt {
 /// Returns a [`MasterLockInspection`] snapshot.
 #[allow(non_snake_case)]
 pub fn inspect_master_lock(timeout_ms: u32, force_wait: bool) -> MasterLockInspection {
-    let filepath = flock_path();
+    let filepath = match flock_path() {
+        Ok(p) => p,
+        Err(err) => {
+            return MasterLockInspection {
+                counter: 0,
+                owner_pid: 0,
+                owner_start_token: 0,
+                generation: 0,
+                state: MasterLockState::Unlocked,
+                health: MasterLockHealth::Unknown,
+                unknown_cause: MasterLockUnknownCause::System,
+                reason: err,
+            };
+        }
+    };
     if hako_flock_open(&filepath).is_none() {
         return MasterLockInspection {
             counter: 0,

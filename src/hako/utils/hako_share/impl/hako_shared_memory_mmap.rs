@@ -33,7 +33,6 @@ fn log_dbg(msg: impl std::fmt::Display) {
     }
 }
 
-use crate::hako::utils::hako_config_loader::hako_config_load;
 use crate::hako::utils::hako_share::r#impl::hako_mmap::{
     HakoMmapObjectType, hako_mmap_close, hako_mmap_create, hako_mmap_destroy, hako_mmap_open,
 };
@@ -125,6 +124,10 @@ pub enum SharedMemoryError {
     SizeMismatch { key: i32, found: u64, requested: usize },
     /// mmap handle could not be opened.
     MmapOpenFailed { key: i32 },
+    /// The runtime config (`core_mmap_path`) could not be resolved, so the
+    /// backing-file location is unknown. No working-directory fallback is
+    /// attempted; the operation is refused with this diagnostic.
+    ConfigUnavailable { key: i32, reason: String },
 }
 
 impl fmt::Display for SharedMemoryError {
@@ -165,6 +168,11 @@ impl fmt::Display for SharedMemoryError {
             SharedMemoryError::MmapOpenFailed { key } => {
                 write!(f, "hako_mmap_open() key={} failed", key)
             }
+            SharedMemoryError::ConfigUnavailable { key, reason } => write!(
+                f,
+                "hako_mmap: core_mmap_path unavailable for key={}: {}",
+                key, reason
+            ),
         }
     }
 }
@@ -193,23 +201,13 @@ impl SharedMemoryMmap {
     /// Build the per-key mmap file path (C++ `get_core_filepath`).
     ///
     /// Reads `core_mmap_path` from the parsed config and appends
-    /// `/mmap-0x{key:02x}.bin`, falling back to `./` when the config is
-    /// unavailable.
-    fn core_filepath(&self, key: i32) -> String {
-        let config = match hako_config_load() {
-            Ok(c) => c,
-            Err(_) => return format!("./mmap-0x{}.bin", key as u32),
-        };
-        let value = match config.param {
-            Some(ref v) => v,
-            None => return format!("./mmap-0x{}.bin", key as u32),
-        };
-        let core_mmap_path = value["core_mmap_path"].as_str().unwrap_or("./");
-        format!(
-            "{}/mmap-0x{:x}.bin",
-            core_mmap_path.trim_end_matches('/'),
-            key as u32
-        )
+    /// `/mmap-0x{key:02x}.bin`. There is no `./` working-directory fallback:
+    /// a missing or invalid config is an `Err` and the caller fails the
+    /// operation instead of scattering backing files into the current
+    /// directory.
+    fn core_filepath(&self, key: i32) -> Result<String, String> {
+        let core_mmap_path = crate::hako::utils::hako_config_loader::core_mmap_path()?;
+        Ok(format!("{}/mmap-0x{:x}.bin", core_mmap_path, key as u32))
     }
 
     /// Look up a region's info by `key`, returning an error when absent.
@@ -231,7 +229,16 @@ impl SharedMemoryMmap {
             return Err(SharedMemoryError::SizeOverflow { key, size });
         }
         let total_size = size + SHARED_MEMORY_META_DATA_TYPE_SIZE;
-        let filepath = self.core_filepath(key);
+        let filepath = match self.core_filepath(key) {
+            Ok(p) => p,
+            Err(reason) => {
+                eprintln!(
+                    "ERROR: create_memory() key={} refused: core_mmap_path unavailable: {}",
+                    key, reason
+                );
+                return Err(SharedMemoryError::ConfigUnavailable { key, reason });
+            }
+        };
 
         let mmap_obj = unsafe { hako_mmap_create(Path::new(&filepath), total_size) };
         if mmap_obj.is_null() {
@@ -294,7 +301,16 @@ impl SharedMemoryMmap {
         }
 
         if !self.shared_memory_map.contains_key(&key) {
-            let filepath = self.core_filepath(key);
+            let filepath = match self.core_filepath(key) {
+                Ok(p) => p,
+                Err(reason) => {
+                    eprintln!(
+                        "ERROR: load_memory() key={} refused: core_mmap_path unavailable: {}",
+                        key, reason
+                    );
+                    return Err(SharedMemoryError::ConfigUnavailable { key, reason });
+                }
+            };
 
             let mmap_obj = unsafe { hako_mmap_open(Path::new(&filepath)) };
             if mmap_obj.is_null() {
@@ -421,23 +437,10 @@ mod tests {
     const KEY_LOCK_UNKNOWN: i32 = 0x0105;
     const TEST_SIZE: usize = 1024;
 
-    /// Point the config loader at the workspace `cpp_core_config.json` for the
-    /// duration of a test, then restore the previous value.
-    #[allow(dead_code)]
-    fn use_workspace_config() {
-        // The repo ships this config at the crate root.
-        let mut path = std::env::current_dir().unwrap_or_default();
-        path.push("cpp_core_config.json");
-        if path.exists() {
-            let prev = std::env::var_os("HAKO_CONFIG_PATH");
-            std::env::set_var("HAKO_CONFIG_PATH", &path);
-            let _ = prev;
-        }
-    }
-
     #[test]
     fn create_then_destroy_roundtrip() {
         let _serial = crate::test_support::config_serial_lock();
+        let (_cfg, _dir) = crate::test_support::TempCoreConfig::new();
         let mut shm = SharedMemoryMmap::new();
         assert!(shm.create_memory(KEY_ROUNDTRIP, TEST_SIZE).is_ok());
         assert_eq!(shm.get_semid(KEY_ROUNDTRIP), KEY_ROUNDTRIP);
@@ -454,6 +457,7 @@ mod tests {
     #[test]
     fn create_zero_size_allocates_only_header() {
         let _serial = crate::test_support::config_serial_lock();
+        let (_cfg, _dir) = crate::test_support::TempCoreConfig::new();
         let mut shm = SharedMemoryMmap::new();
         assert!(shm.create_memory(KEY_ZERO_SIZE, 0).is_ok());
         let info = &shm.shared_memory_map[&KEY_ZERO_SIZE];
@@ -464,6 +468,7 @@ mod tests {
     #[test]
     fn load_after_create_matches_data_size() {
         let _serial = crate::test_support::config_serial_lock();
+        let (_cfg, _dir) = crate::test_support::TempCoreConfig::new();
         let mut shm = SharedMemoryMmap::new();
         assert!(shm.create_memory(KEY_LOAD_AFTER_CREATE, TEST_SIZE).is_ok());
         let payload = shm.load_memory(KEY_LOAD_AFTER_CREATE, TEST_SIZE).expect("payload");
@@ -477,9 +482,10 @@ mod tests {
     #[test]
     fn load_with_wrong_size_fails() {
         let _serial = crate::test_support::config_serial_lock();
+        let (_cfg, _dir) = crate::test_support::TempCoreConfig::new();
         log_dbg("DEBUG test start");
         let mut shm = SharedMemoryMmap::new();
-        let path = shm.core_filepath(KEY_WRONG_SIZE);
+        let path = shm.core_filepath(KEY_WRONG_SIZE).expect("config installed");
         log_dbg(format!("DEBUG core_filepath={}", path));
         std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap())
             .expect("config dir must exist");
@@ -525,6 +531,7 @@ mod tests {
     #[test]
     fn load_zero_size_is_noop() {
         let _serial = crate::test_support::config_serial_lock();
+        let (_cfg, _dir) = crate::test_support::TempCoreConfig::new();
         let mut shm = SharedMemoryMmap::new();
         assert!(shm.create_memory(KEY_ZERO_SIZE_NOOP, TEST_SIZE).is_ok());
         assert!(shm.load_memory(KEY_ZERO_SIZE_NOOP, 0).is_err());

@@ -94,9 +94,28 @@ pub const HAKO_LOGGER_ROTNUM: usize = 3;
 #[allow(unused)]
 pub const HAKO_PDU_CHANNEL_MAX: usize = env_or(option_env!("HAKO_PDU_CHANNEL_MAX"), 8192);
 
-/// Default path to the runtime configuration file.
+/// Default path to the runtime configuration file (POSIX historical location).
 #[allow(unused)]
 pub const HAKO_CONFIG_DEFAULT_PATH: &str = "/etc/hakoniwa/cpp_core_config.json";
+
+/// Resolve the default runtime config path for the current platform.
+///
+/// POSIX keeps the historical `/etc/hakoniwa` location. Windows has no
+/// `/etc`, so the same-meaning location is `%PROGRAMDATA%\hakoniwa`
+/// (per-machine application data), mirroring the C++
+/// `hako_config_default_path()` and the CMake default install dir.
+pub fn config_default_path() -> String {
+    #[cfg(windows)]
+    {
+        let program_data = std::env::var("PROGRAMDATA")
+            .unwrap_or_else(|_| "C:\\ProgramData".to_string());
+        format!("{}\\hakoniwa\\cpp_core_config.json", program_data)
+    }
+    #[cfg(not(windows))]
+    {
+        HAKO_CONFIG_DEFAULT_PATH.to_string()
+    }
+}
 
 /// Maximum number of semaphores.
 #[allow(unused)]

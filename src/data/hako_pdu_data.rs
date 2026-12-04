@@ -4,7 +4,6 @@ use crate::data::hako_master_data::HakoPduMetaDataType;
 use crate::types::hako_types::{HakoPduChannelIdType, HakoAssetIdType};
 use crate::config::{HAKO_PDU_CHANNEL_MAX, HAKO_DATA_MAX_ASSET_NUM, HAKO_FIXED_STRLEN_MAX, HAKO_SHARED_MEMORY_ID_1};
 use crate::data::hako_base_data::HakoTimeModeType;
-use crate::hako::utils::hako_config_loader::hako_config_load;
 use crate::hako::utils::hako_string::hako_string2fixed;
 use crate::share::hako_sem_flock::{hako_flock_acquire, hako_flock_create, HakoFlockObject};
 use crate::share::hako_shared_memory::HakoSharedMemory;
@@ -46,17 +45,14 @@ fn cpu_relax_backoff(spins: &mut u32) {
 }
 
 /// Path of the PDU-init lock file, mirroring the C++
-/// `get_pdu_init_lock_filepath()`: `<core_mmap_path>/pdu_init.lock`, falling
-/// back to `./pdu_init.lock` when no `core_mmap_path` is configured.
-fn pdu_init_lock_filepath() -> String {
-    if let Ok(cfg) = hako_config_load() {
-        if let Some(param) = cfg.param {
-            if let Some(core_mmap_path) = param.get("core_mmap_path").and_then(|v| v.as_str()) {
-                return format!("{}/pdu_init.lock", core_mmap_path.trim_end_matches('/'));
-            }
-        }
-    }
-    "./pdu_init.lock".to_string()
+/// `get_pdu_init_lock_filepath()`: `<core_mmap_path>/pdu_init.lock`.
+///
+/// There is no `./pdu_init.lock` working-directory fallback: a missing or
+/// invalid config is reported to the caller, which fails the operation
+/// instead of scattering lock files into the current directory.
+fn pdu_init_lock_filepath() -> Result<String, String> {
+    let core_mmap_path = crate::hako::utils::hako_config_loader::core_mmap_path()?;
+    Ok(format!("{}/pdu_init.lock", core_mmap_path))
 }
 
 /// Acquire the PDU-init flock, blocking until held. Mirrors the C++
@@ -64,11 +60,20 @@ fn pdu_init_lock_filepath() -> String {
 /// `hako_flock_acquire` maps to `flock(2)` `LOCK_EX` (blocking), so it
 /// interoperates with the C++ asset process which takes the same lock in
 /// `HakoPduData::load()`. A transient acquire error is ignored (best-effort
-/// serialization; the segment create below is still correct).
-fn acquire_pdu_init_lock() -> HakoFlockObject {
-    let mut lock = hako_flock_create(pdu_init_lock_filepath());
+/// serialization; the segment create below is still correct). A missing
+/// config or an un-creatable lock file is fatal for the operation: `None`
+/// is returned with an ERROR log and the caller must abort.
+fn acquire_pdu_init_lock() -> Option<HakoFlockObject> {
+    let filepath = match pdu_init_lock_filepath() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("ERROR: failed to resolve pdu init lock file path: {}", err);
+            return None;
+        }
+    };
+    let mut lock = hako_flock_create(filepath);
     let _ = hako_flock_acquire(&mut lock);
-    lock
+    Some(lock)
 }
 
 /// Maximum PDU channels per asset. Must match C++ `HAKO_PDU_CHANNEL_MAX` = 8192
@@ -300,7 +305,12 @@ impl HakoPduData {
             return;
         }
         // Serialize against the asset processes' `load()` on the same segment.
-        let _init_lock = acquire_pdu_init_lock();
+        // A missing config / un-creatable lock file aborts the create (ERROR
+        // already logged), mirroring the C++ early return on a null init lock.
+        let _init_lock = match acquire_pdu_init_lock() {
+            Some(lock) => lock,
+            None => return,
+        };
 
         unsafe {
             (*self.pdu_meta_data).mode = HakoTimeModeType::Asset;
@@ -356,7 +366,10 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return false;
         }
-        let _init_lock = acquire_pdu_init_lock();
+        let _init_lock = match acquire_pdu_init_lock() {
+            Some(lock) => lock,
+            None => return false,
+        };
         if !self.pdu_.is_null() {
             return true;
         }
@@ -392,7 +405,10 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return;
         }
-        let _init_lock = acquire_pdu_init_lock();
+        let _init_lock = match acquire_pdu_init_lock() {
+            Some(lock) => lock,
+            None => return,
+        };
         if self.pdu_.is_null() {
             // PDU was never created; nothing to clear. Lock released on drop.
             return;
