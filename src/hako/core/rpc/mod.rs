@@ -31,10 +31,10 @@ unsafe impl Send for MasterDataPtr {}
 /// Return whether a `u32` master-data pid belongs to the current process.
 ///
 /// The pid fields in the shared master-data layout are `u32` (ABI), while
-/// [`HakoContext::is_same_pid`] compares against a `PidType` (`i32`). This
-/// adapter converts and forwards the comparison.
+/// [`HakoContext::is_same_pid`] compares against a `PidType` (`i32` on Unix,
+/// `u32` on Windows). This adapter converts and forwards the comparison.
 fn is_same_process(pid: u32) -> bool {
-    HakoContext::new().is_same_pid(pid as i32)
+    HakoContext::new().is_same_pid(pid as crate::types::hako_osdeps::PidType)
 }
 
 // `not_unsafe_ptr_arg_deref` is triggered because this free function
@@ -72,7 +72,7 @@ pub fn notify(master_data: *mut HakoMasterData, asset_id: HakoAssetIdType, event
 
             // If the asset runs in another process, signal the semaphore and
             // return; the asset's proxy thread will pick up the event.
-            if !HakoContext::new().is_same_pid(asset_pid as i32) {
+            if !HakoContext::new().is_same_pid(asset_pid as crate::types::hako_osdeps::PidType) {
                 hako_sem_flock::asset_up(
                     unsafe { (*master_data).get_semid() },
                     asset_id,

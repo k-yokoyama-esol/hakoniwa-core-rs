@@ -79,6 +79,7 @@ impl HakoProcessIdentity {
 /// POSIX branch, which parses `/proc/<pid>/stat` and returns the value of field
 /// 22 (`starttime`) as the start token. Returns an error string when the file
 /// cannot be read or parsed, matching the C++ `false`-returns on failure.
+#[cfg(unix)]
 fn process_start_token(pid: i64) -> Result<StartToken, String> {
     if pid <= 0 {
         return Err(format!("negative or zero pid {}", pid));
@@ -118,6 +119,58 @@ fn process_start_token(pid: i64) -> Result<StartToken, String> {
     token_value.ok_or_else(|| format!("{} field 22 not numeric", path))
 }
 
+/// Windows start-token lookup: the process creation time as a 64-bit
+/// FILETIME (100ns ticks since 1601-01-01), obtained via `GetProcessTimes`.
+///
+/// This mirrors the Linux `starttime` role: a value derived from process
+/// creation that distinguishes a recycled PID from the original owner. The
+/// handle is opened with `PROCESS_QUERY_LIMITED_INFORMATION`, which succeeds
+/// for most live processes without elevated rights.
+#[cfg(windows)]
+fn process_start_token(pid: i64) -> Result<StartToken, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
+    if handle.is_null() {
+        let last_error = unsafe { GetLastError() };
+        if last_error == ERROR_INVALID_PARAMETER {
+            return Err(format!("process {} does not exist", pid));
+        }
+        return Err(format!("failed to open process {}: win32 error {}", pid, last_error));
+    }
+    let mut creation = 0u64;
+    let mut exit = 0u64;
+    let mut kernel = 0u64;
+    let mut user = 0u64;
+    let ok = unsafe {
+        GetProcessTimes(
+            handle,
+            &mut creation as *mut u64 as *mut _,
+            &mut exit as *mut u64 as *mut _,
+            &mut kernel as *mut u64 as *mut _,
+            &mut user as *mut u64 as *mut _,
+        )
+    };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        let last_error = unsafe { GetLastError() };
+        if last_error == ERROR_ACCESS_DENIED {
+            return Err(format!("access denied reading start time of process {}", pid));
+        }
+        return Err(format!(
+            "failed to read start time of process {}: win32 error {}",
+            pid, last_error
+        ));
+    }
+    if creation == 0 {
+        return Err(format!("process {} has a zero creation time", pid));
+    }
+    Ok(creation)
+}
+
 /// Whether `identity` still refers to a live process.
 ///
 /// Mirrors the C++ `hako_check_process_identity`. Returns
@@ -138,18 +191,39 @@ pub fn hako_check_process_identity(
     // signal. `ESRCH` means the PID is definitely missing; `EPERM` means the
     // PID exists but we lack permission to signal it, so we fall through to the
     // start-token comparison.
-    let probe = unsafe { libc::kill(identity.pid as i32, 0) };
-    if probe != 0 {
-        let last_errno = unsafe { *libc::__errno_location() };
-        match last_errno {
-            libc::ESRCH => {
-                return classify_lookup(true, false, false, identity.start_token, 0);
-            }
-            libc::EPERM => { /* exists but unauthorized; compare tokens */ }
-            _ => {
-                return HakoProcessIdentityStatus::Unknown;
+    #[cfg(unix)]
+    {
+        let probe = unsafe { libc::kill(identity.pid as i32, 0) };
+        if probe != 0 {
+            let last_errno = unsafe { *libc::__errno_location() };
+            match last_errno {
+                libc::ESRCH => {
+                    return classify_lookup(true, false, false, identity.start_token, 0);
+                }
+                libc::EPERM => { /* exists but unauthorized; compare tokens */ }
+                _ => {
+                    return HakoProcessIdentityStatus::Unknown;
+                }
             }
         }
+    }
+    // Windows equivalent of the `kill(pid, 0)` probe: `OpenProcess` fails with
+    // `ERROR_INVALID_PARAMETER` when the PID no longer exists. Access-denied
+    // means the process is alive but not openable, so - like `EPERM` - we fall
+    // through to the start-token comparison.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, identity.pid as u32) };
+        if handle.is_null() {
+            let last_error = unsafe { GetLastError() };
+            if last_error == ERROR_INVALID_PARAMETER {
+                return classify_lookup(true, false, false, identity.start_token, 0);
+            }
+            return HakoProcessIdentityStatus::Unknown;
+        }
+        unsafe { CloseHandle(handle) };
     }
 
     match process_start_token(identity.pid) {

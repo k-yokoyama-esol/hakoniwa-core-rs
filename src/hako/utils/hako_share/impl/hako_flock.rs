@@ -1,51 +1,93 @@
-//! POSIX file-lock abstraction.
+//! Cross-platform advisory file-lock abstraction.
 //!
-//! Faithful port of `posix/hako_flock.rs`, a thin wrapper over the POSIX
-//! `flock(2)` advisory lock. It deliberately avoids the System V `shmget`/
-//! `shmat` primitives that the rest of the shared-memory layer also avoids.
+//! Faithful port of `posix/hako_flock.rs`, a thin wrapper over the advisory
+//! file lock that the master lock and PDU-init lock are built on. The lock
+//! substrate is the standard library's file locking (`File::lock`,
+//! `File::try_lock`, `File::unlock`, stable since Rust 1.89), which maps to
+//! `flock(2)` on Unix and `LockFileEx`/`UnlockFile` on Windows. The previous
+//! `nix`/`libc` substrate called `flock(2)` unconditionally and was the last
+//! Windows blocker in the master-lock path; the syscall sequence on Linux is
+//! unchanged.
 //!
 //! This module is a private implementation detail of the C++ port tree. It
 //! reuses `HakoFlockWaitError` produced by
 //! `crate::hako::utils::hako_share::r#impl::hako_flock_wait`, which is the
 //! error the C++ acquire loop surfaces when a bounded wait elapses.
 //!
-//! The low-level fd operations (`open`, `pwrite`, `pread`, `ftruncate`,
-//! `fstat`) are performed with the `libc` crate directly.
+//! The low-level file operations (`open`, positional read/write, truncate,
+//! size) are performed with `std::fs::File` so the module compiles on every
+//! platform the standard library supports.
 
 use crate::config::HAKO_CONFIG_MAX_SEM;
 use crate::hako::utils::hako_share::r#impl::hako_flock_wait::{
     hako_flock_wait_checkpoint, hako_flock_wait_is_enabled, hako_flock_wait_now_ms, HakoFlockWaitError,
     HakoFlockWaitErrorType,
 };
-use nix::errno::Errno;
-use nix::fcntl::open as nix_open;
-use nix::fcntl::{flock, FlockArg, OFlag};
-use nix::sys::stat::fstat;
-use nix::sys::stat::Mode;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
 use std::os::raw::c_int;
-use std::os::raw::c_void;
 
-// Re-export libc helpers used by this module.
-use libc::{close, ftruncate, pread, pwrite};
+/// Builds the system-level error surfaced when a lock call fails for a
+/// reason other than contention. Mirrors the C++
+/// `HakoFlockWaitError::SystemError` path.
+fn system_lock_error() -> HakoFlockWaitError {
+    HakoFlockWaitError::new(
+        HakoFlockWaitErrorType::SystemError,
+        "file-lock acquisition failed",
+    )
+}
 
-/// A single POSIX advisory file lock over a path on disk.
+/// Writes `buf` at `offset` without moving the file position (`pwrite`).
+#[cfg(unix)]
+fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.write_at(buf, offset)
+}
+
+/// Reads `buf` at `offset` without moving the file position (`pread`).
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+/// Windows equivalent of `pwrite` (`seek_write`).
+#[cfg(windows)]
+fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_write(buf, offset)
+}
+
+/// Windows equivalent of `pread` (`seek_read`).
+#[cfg(windows)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+/// Opens an existing lock file read-write without creating it.
+fn open_read_write(path: &str) -> std::io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(path)
+}
+
+/// A single advisory file lock over a path on disk.
 ///
 /// Mirrors the C++ `HakoFlockObjectType`, which only exposes the `lock_count`
-/// and `created` fields to callers. The internal file descriptor and path are
+/// and `created` fields to callers. The internal file handle and path are
 /// kept private here instead of being handed out via a `void *obj` handle.
 #[derive(Debug)]
 pub struct HakoFlockObject {
     lock_count: c_int,
     created: bool,
-    fd: c_int,
+    file: Option<File>,
 }
 
 impl HakoFlockObject {
-    fn new(fd: c_int, created: bool) -> Self {
+    fn new(file: File, created: bool) -> Self {
         HakoFlockObject {
             lock_count: 0,
             created,
-            fd,
+            file: Some(file),
         }
     }
 
@@ -70,35 +112,33 @@ impl HakoFlockObject {
             return Ok(());
         }
 
-        let fd = self.fd;
+        let Some(file) = self.file.as_ref() else {
+            return Err(system_lock_error());
+        };
         if !hako_flock_wait_is_enabled() {
-            loop {
-                match flock(fd, FlockArg::LockExclusive) {
-                    Ok(()) => break,
-                    Err(Errno::EINTR) => continue,
-                    Err(_) => {
-                        return Err(HakoFlockWaitError::new(
-                            HakoFlockWaitErrorType::SystemError,
-                            "file-lock acquisition failed",
-                        ));
-                    }
-                }
+            // `File::lock` is the blocking `flock(2)` LOCK_EX path and
+            // retries interrupted syscalls internally.
+            if file.lock().is_err() {
+                return Err(system_lock_error());
             }
         } else {
             let started_at_ms = hako_flock_wait_now_ms();
             loop {
                 hako_flock_wait_checkpoint(started_at_ms)?;
-                match flock(fd, FlockArg::LockExclusiveNonblock) {
+                match file.try_lock() {
                     Ok(()) => break,
-                    Err(Errno::EWOULDBLOCK) | Err(Errno::EINTR) => {
+                    // Contention (EWOULDBLOCK/EAGAIN) or an interrupted
+                    // syscall keeps the bounded-wait loop spinning, matching
+                    // the previous `flock(2)` LOCK_NB handling.
+                    Err(TryLockError::WouldBlock) => {
                         std::thread::sleep(std::time::Duration::from_millis(20))
                     }
-                    Err(_) => {
-                        return Err(HakoFlockWaitError::new(
-                            HakoFlockWaitErrorType::SystemError,
-                            "file-lock acquisition failed",
-                        ));
+                    Err(TryLockError::Error(ref err))
+                        if err.kind() == ErrorKind::Interrupted =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20))
                     }
+                    Err(_) => return Err(system_lock_error()),
                 }
             }
         }
@@ -120,12 +160,16 @@ impl HakoFlockObject {
             return Ok(());
         }
 
-        match flock(self.fd, FlockArg::LockExclusiveNonblock) {
+        let Some(file) = self.file.as_ref() else {
+            panic!("file-lock acquisition failed");
+        };
+        match file.try_lock() {
             Ok(()) => {
                 self.lock_count = 1;
                 Ok(())
             }
-            Err(Errno::EWOULDBLOCK) | Err(Errno::EINTR) => Err("busy"),
+            Err(TryLockError::WouldBlock) => Err("busy"),
+            Err(TryLockError::Error(ref err)) if err.kind() == ErrorKind::Interrupted => Err("busy"),
             Err(_) => panic!("file-lock acquisition failed"),
         }
     }
@@ -143,12 +187,16 @@ impl HakoFlockObject {
             self.lock_count += 1;
             return 0;
         }
-        match flock(self.fd, FlockArg::LockExclusiveNonblock) {
+        let Some(file) = self.file.as_ref() else {
+            return -1;
+        };
+        match file.try_lock() {
             Ok(()) => {
                 self.lock_count = 1;
                 0
             }
-            Err(Errno::EWOULDBLOCK) | Err(Errno::EINTR) => 1,
+            Err(TryLockError::WouldBlock) => 1,
+            Err(TryLockError::Error(ref err)) if err.kind() == ErrorKind::Interrupted => 1,
             Err(_) => -1,
         }
     }
@@ -162,7 +210,9 @@ impl HakoFlockObject {
             self.lock_count -= 1;
         }
         if self.lock_count <= 0 {
-            let _ = flock(self.fd, FlockArg::Unlock);
+            if let Some(file) = self.file.as_ref() {
+                let _ = file.unlock();
+            }
         }
     }
 
@@ -170,11 +220,10 @@ impl HakoFlockObject {
     ///
     /// Mirrors the C++ `hako_flock_write`.
     pub fn write_int(&self, index: usize, value: i32) {
-        let offset = (index * std::mem::size_of::<i32>()) as i64;
+        let offset = index * std::mem::size_of::<i32>();
         let value_bytes = value.to_ne_bytes();
-        let ret = unsafe { pwrite(self.fd, &value_bytes as *const _ as *const c_void, value_bytes.len(), offset) };
-        if let Err(err) = Errno::result(ret) {
-            eprintln!("ERROR: hako_flock_write() error={:?}", err);
+        if !self.write_bytes(offset, &value_bytes) {
+            eprintln!("ERROR: hako_flock_write() error=incomplete write");
         }
     }
 
@@ -182,21 +231,32 @@ impl HakoFlockObject {
     ///
     /// Mirrors the C++ `hako_flock_read`.
     pub fn read_int(&self, index: usize) -> Option<i32> {
-        let offset = (index * std::mem::size_of::<i32>()) as i64;
+        let offset = index * std::mem::size_of::<i32>();
         let mut buf = [0u8; std::mem::size_of::<i32>()];
-        let ret = unsafe { pread(self.fd, &mut buf as *mut _ as *mut c_void, buf.len(), offset) };
-        if Errno::result(ret).is_err() {
-            return None;
+        if self.read_bytes(offset, &mut buf) {
+            Some(i32::from_ne_bytes(buf))
+        } else {
+            None
         }
-        Some(i32::from_ne_bytes(buf))
     }
 
     /// Writes `data` at `offset`. Returns `true` on a full write.
     ///
     /// Mirrors the C++ `hako_flock_write_bytes`.
     pub fn write_bytes(&self, offset: usize, data: &[u8]) -> bool {
-        let bytes_written = unsafe { pwrite(self.fd, data as *const _ as *const c_void, data.len(), offset as i64) };
-        Errno::result(bytes_written).map(|w| w as usize == data.len()).unwrap_or(false)
+        let Some(file) = self.file.as_ref() else {
+            return false;
+        };
+        let mut written = 0usize;
+        while written < data.len() {
+            match write_at(file, &data[written..], (offset + written) as u64) {
+                Ok(0) => return false,
+                Ok(n) => written += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// Reads exactly `data.len()` bytes at `offset`. Returns `true` on a full
@@ -204,39 +264,43 @@ impl HakoFlockObject {
     ///
     /// Mirrors the C++ `hako_flock_read_bytes`.
     pub fn read_bytes(&self, offset: usize, data: &mut [u8]) -> bool {
-        let bytes_read = unsafe { pread(self.fd, data as *mut _ as *mut c_void, data.len(), offset as i64) };
-        Errno::result(bytes_read).map(|r| r as usize == data.len()).unwrap_or(false)
+        let Some(file) = self.file.as_ref() else {
+            return false;
+        };
+        let mut read = 0usize;
+        while read < data.len() {
+            match read_at(file, &mut data[read..], (offset + read) as u64) {
+                Ok(0) => return false,
+                Ok(n) => read += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// Returns the size of the backing file in bytes, or `0` on error.
     ///
     /// Mirrors the C++ `hako_flock_size`.
     pub fn size(&self) -> usize {
-        match fstat(self.fd) {
-            Ok(meta) => {
-                if meta.st_size < 0 {
-                    0
-                } else {
-                    meta.st_size as usize
-                }
-            }
-            Err(_) => 0,
+        match self.file.as_ref().map(|file| file.metadata()) {
+            Some(Ok(meta)) => meta.len() as usize,
+            _ => 0,
         }
     }
 
-    /// Closes the backing file descriptor without releasing the lock nesting.
+    /// Closes the backing file without releasing the lock nesting.
+    ///
+    /// The OS releases any advisory lock still held once the handle is
+    /// dropped, so closing is infallible through the standard library.
     ///
     /// Mirrors the C++ `hako_flock_close`.
     pub fn close(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.fd >= 0 {
-            let ret = unsafe { close(self.fd) };
-            Errno::result(ret)?;
-        }
-        self.fd = -1;
+        self.file = None;
         Ok(())
     }
 
-    /// Drops the lock and closes the backing file descriptor.
+    /// Drops the lock and closes the backing file.
     ///
     /// Mirrors the C++ `hako_flock_destroy`, which delegates to
     /// `hako_flock_close`.
@@ -247,7 +311,7 @@ impl HakoFlockObject {
 
 impl Drop for HakoFlockObject {
     fn drop(&mut self) {
-        // A leaked lock is not catastrophic; the OS releases it on descriptor
+        // A leaked lock is not catastrophic; the OS releases it on handle
         // close. We ignore the error to keep Drop infallible.
         let _ = self.close();
     }
@@ -270,33 +334,37 @@ pub fn create(path: &str) -> Option<HakoFlockObject> {
 /// the master lock, which needs a file large enough to hold the master-lock
 /// metadata block that follows the semaphore index table.
 pub fn create_with_size(path: &str, create_size: usize) -> Option<HakoFlockObject> {
-    let oflag = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL;
-    let fd = match nix_open(path, oflag, Mode::from_bits_truncate(0o644)) {
-        Ok(fd) => fd,
-        Err(Errno::EEXIST) => {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644);
+    }
+    match options.open(path) {
+        Ok(file) => {
+            // Resize the file to the requested size (ftruncate).
+            if let Err(err) = file.set_len(create_size as u64) {
+                eprintln!("ERROR: can not set size of flock file:{}: {}", path, err);
+                return None;
+            }
+            Some(HakoFlockObject::new(file, true))
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
             // File already exists, open it read-write.
-            match nix_open(path, OFlag::O_RDWR, Mode::empty()) {
-                Ok(fd) => return Some(HakoFlockObject::new(fd, false)),
+            match open_read_write(path) {
+                Ok(file) => Some(HakoFlockObject::new(file, false)),
                 Err(err) => {
                     eprintln!("ERROR: can not open flock file:{}: {:?}", path, err);
-                    return None;
+                    None
                 }
             }
         }
         Err(err) => {
             eprintln!("ERROR: can not create flock file:{}: {:?}", path, err);
-            return None;
+            None
         }
-    };
-
-    // Resize the file to the requested size.
-    if Errno::result(unsafe { ftruncate(fd, create_size as i64) }).is_err() {
-        eprintln!("ERROR: can not set size of flock file:{}: {}", path, Errno::last());
-        let _ = unsafe { close(fd) };
-        return None;
     }
-
-    Some(HakoFlockObject::new(fd, true))
 }
 
 /// Opens an existing lock without creating the backing file.
@@ -305,14 +373,13 @@ pub fn create_with_size(path: &str, create_size: usize) -> Option<HakoFlockObjec
 ///
 /// Mirrors the C++ `hako_flock_open`.
 pub fn open(path: &str) -> Option<HakoFlockObject> {
-    let fd = match nix_open(path, OFlag::O_RDWR, Mode::empty()) {
-        Ok(fd) => fd,
+    match open_read_write(path) {
+        Ok(file) => Some(HakoFlockObject::new(file, false)),
         Err(err) => {
             eprintln!("ERROR: can not open flock file:{}: {:?}", path, err);
-            return None;
+            None
         }
-    };
-    Some(HakoFlockObject::new(fd, false))
+    }
 }
 
 #[cfg(test)]

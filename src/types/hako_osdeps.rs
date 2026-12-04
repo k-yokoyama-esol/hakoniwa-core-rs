@@ -13,14 +13,12 @@ pub fn usleep(microseconds: u64) {
 }
 
 /// Get current process ID
+///
+/// `std::process::id()` is platform-independent and returns the OS process id,
+/// which the master lock records as its owner pid. The previous Windows
+/// placeholder returned `0`, which the master-lock recovery logic treats as
+/// "not captured" and broke stale-lock detection; the real pid is required.
 #[inline]
 pub fn get_pid() -> PidType {
-    #[cfg(unix)]
-    {
-        std::process::id() as i32
-    }
-    #[cfg(windows)]
-    {
-        0 // Placeholder for Windows
-    }
+    std::process::id() as PidType
 }

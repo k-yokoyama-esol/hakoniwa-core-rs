@@ -28,6 +28,8 @@ pub struct HakoMmapObjectType {
 
 // The C++ `HakoMmapFileHandleObjectType` owns the fd and size and is pointed to
 // by `HakoMmapObjectType::obj`. Rust owns the whole handle for its lifetime.
+// Only the POSIX backend has a live file-descriptor handle to own.
+#[cfg(unix)]
 #[repr(C)]
 struct HakoMmapFileHandleObject {
     fd: i32,
@@ -194,6 +196,7 @@ pub unsafe fn hako_mmap_destroy(handle: *mut HakoMmapObjectType) {
 }
 
 /// Size of a leaked file-handle object, inferred via the live handle.
+#[cfg(unix)]
 fn size_of_handle(obj: *mut c_void) -> usize {
     if obj.is_null() {
         0
@@ -205,6 +208,7 @@ fn size_of_handle(obj: *mut c_void) -> usize {
 }
 
 /// Read the live file descriptor from a leaked handle object's `fd` slot.
+#[cfg(unix)]
 fn handle_fd(obj: *mut c_void) -> Option<i32> {
     if obj.is_null() {
         return None;
@@ -219,9 +223,35 @@ fn handle_fd(obj: *mut c_void) -> Option<i32> {
 /// # Safety
 /// `ptr` must be a raw pointer produced by [`Box::into_raw`] on a
 /// `HakoMmapFileHandleObject` and not yet freed.
+#[cfg(unix)]
 unsafe fn free_file_handle(ptr: *mut c_void) {
     if ptr.is_null() {
         return;
     }
     let _ = Box::from_raw(ptr as *mut HakoMmapFileHandleObject);
 }
+
+/// Non-POSIX stubs so the module compiles everywhere.
+///
+/// The live shared-memory path uses `memmap2` (`src/share/hako_shared_memory.rs`);
+/// this C++-parity `mmap(2)` shim only has a POSIX implementation. On other
+/// hosts each entry point reports the unsupported path and returns
+/// `null_mut()`, exactly as the module documentation promises, so callers can
+/// detect the failure.
+#[cfg(not(unix))]
+pub unsafe fn hako_mmap_create(filepath: &Path, _size: usize) -> *mut HakoMmapObjectType {
+    eprintln!("ERROR: mmap backend is not supported on this platform: {}", filepath.display());
+    std::ptr::null_mut()
+}
+
+#[cfg(not(unix))]
+pub unsafe fn hako_mmap_open(filepath: &Path) -> *mut HakoMmapObjectType {
+    eprintln!("ERROR: mmap backend is not supported on this platform: {}", filepath.display());
+    std::ptr::null_mut()
+}
+
+#[cfg(not(unix))]
+pub unsafe fn hako_mmap_close(_handle: *mut HakoMmapObjectType) {}
+
+#[cfg(not(unix))]
+pub unsafe fn hako_mmap_destroy(_handle: *mut HakoMmapObjectType) {}
