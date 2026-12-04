@@ -108,4 +108,4 @@ Configuration values are defined in `config/hako_config.hpp`. Main constants:
 - `HAKO_ASSET_TIMEOUT_USEC` : asset timeout value.
 
 ## Sample
-Basic implementations of master, asset and command tools can be found under `sample/base-procs`. Use these as references for real applications.
+Basic implementations of master, asset and command tools live in the parent repository **hakoniwa-core-pro** under `examples/` and `sources/command/` (used from the C++ side through the FFI).

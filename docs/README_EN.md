@@ -9,7 +9,7 @@ Hakoniwa-core-rs is the Rust implementation of the **core library of the simulat
 ## Stack Overview
 1. Shared memory layer manages master data and PDU buffers.
 2. Controller interfaces (master / asset / event) provide the public API.
-3. Sample processes under `sample/` demonstrate typical usage.
+3. Usage examples live in the parent repository **hakoniwa-core-pro** under `examples/` (C++ side calling through the FFI).
 
 ## Simulation Flow
 The following sequence diagram outlines how each component interacts during a typical run.

@@ -13,7 +13,7 @@ Hakoniwa-core-rs は **シミュレーションハブの本体** となるコア
 ## Stack Overview
 1. Shared memory layer manages master data and PDU buffers.
 2. Controller interfaces (master / asset / event) provide the public API.
-3. Sample processes under `sample/` demonstrate typical usage.
+3. 利用例は親リポジトリ **hakoniwa-core-pro** の `examples/`（C++ 側から FFI 経由）を参照してください。
 
 ## Simulation Flow
 The following sequence diagram outlines how each component interacts during a
@@ -62,5 +62,6 @@ sequenceDiagram
 
 ## Required
 - Rust ツールチェーン（`cargo` / `rustc`）
-  - ビルド: `cargo build --release`
+  - 統合ビルド: 親リポジトリ hakoniwa-core-pro の `bash build.bash`（ビルド上限7変数を CMake 経由で配布するため、これが正）
   - テスト: `cargo test --workspace`
+  - 注意: 素の `cargo build --release` は `HAKO_DATA_MAX_ASSET_NUM` 等のビルド上限 env なしで `.so` を作るため、共有メモリ ABI 不一致になります（開発用チェックのみ可）
