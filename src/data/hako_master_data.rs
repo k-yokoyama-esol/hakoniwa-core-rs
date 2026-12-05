@@ -192,6 +192,21 @@ impl HakoMasterData {
         unsafe { &mut *self.master_datap }
     }
 
+    /// Mutable reference to the mapped master-data struct from `&self`.
+    ///
+    /// For `&self` methods (like [`Self::add_log`]) that mutate the segment
+    /// under the master-lock contract: mutation is serialized by the master
+    /// lock, exactly as in C++ where `master_datap_` is a mutable pointer
+    /// reached through a const object. See [`Self::data_mut`] for the
+    /// `&mut self` variant used by locking callers.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    fn shared_data_mut(&self) -> &mut HakoMasterDataType {
+        // SAFETY: see `data()`; exclusivity is provided by the master lock,
+        // not the borrow checker (same contract as `data_mut`).
+        unsafe { &mut *self.master_datap }
+    }
+
     /// Construct a master-data handle, defaulting to `shm`-type segment.
     pub fn new() -> Self {
         Self {
@@ -234,16 +249,18 @@ impl HakoMasterData {
             return Err("HakoMasterData::init: lock_memory returned null".to_string());
         }
         let datap = mut_datap as *mut HakoMasterDataType;
+        self.master_datap = datap;
         // Zero the segment, then stamp the master pid from this process.
+        // SAFETY: `datap` points at the freshly mapped segment of
+        // `size_of::<HakoMasterDataType>()` bytes (mapped by `create_memory`
+        // above, still locked for this thread).
         unsafe {
             std::ptr::write_bytes(datap, 0, 1);
-            (*datap).master_pid = HakoContext::new().get_pid() as u32;
         }
+        self.data_mut().master_pid = HakoContext::new().get_pid() as u32;
         self.shmp.unlock_memory(HAKO_SHARED_MEMORY_ID_0);
-        self.master_datap = datap;
-        self.pdu = Some(unsafe {
-            HakoPduData::new(std::ptr::addr_of_mut!((*datap).pdu_meta_data))
-        });
+        let pdu_meta = &mut self.data_mut().pdu_meta_data as *mut _;
+        self.pdu = Some(HakoPduData::new(pdu_meta));
         Ok(())
     }
 
@@ -272,9 +289,8 @@ impl HakoMasterData {
             return Ok(false);
         }
         self.master_datap = datap;
-        self.pdu = Some(unsafe {
-            HakoPduData::new(std::ptr::addr_of_mut!((*datap).pdu_meta_data))
-        });
+        let pdu_meta = &mut self.data_mut().pdu_meta_data as *mut _;
+        self.pdu = Some(HakoPduData::new(pdu_meta));
         Ok(true)
     }
 
@@ -664,14 +680,12 @@ impl HakoMasterData {
         // NUL-terminate into the fixed-size buffer, matching C++ vsnprintf semantics.
         let bytes = formatted.as_bytes();
         let len = bytes.len().min(HAKO_LOGGER_ENTRYSIZE - 1);
-        unsafe {
-            let master = &mut *self.master_datap;
-            let idx = master.log.index as usize;
-            let dst = &mut master.log.data[idx][..len];
-            dst.copy_from_slice(&bytes[..len]);
-            master.log.data[idx][len] = 0;
-            master.log.index += 1;
-        }
+        let master = self.shared_data_mut();
+        let idx = master.log.index as usize;
+        let dst = &mut master.log.data[idx][..len];
+        dst.copy_from_slice(&bytes[..len]);
+        master.log.data[idx][len] = 0;
+        master.log.index += 1;
     }
 
     /// Append a leveled log entry, prepending "[LEVEL [file:line func]]".
