@@ -72,6 +72,40 @@ struct MasterSlot {
 // serialised by the master lock, same contract as the C++ shared_ptr).
 unsafe impl Send for MasterSlot {}
 
+impl MasterSlot {
+    /// Shared view of the leaked `HakoMasterData` wrapper.
+    ///
+    /// The single read accessor through which every FFI entry point borrows
+    /// the master data, so the raw `data` pointer is dereferenced exactly
+    /// here. Callers hold the `MASTER` mutex (via `lock_slot`) for the whole
+    /// borrow, so no other FFI call mutates the wrapper concurrently.
+    #[inline]
+    fn get(&self) -> &HakoMasterData {
+        // SAFETY: `data` is the wrapper leaked by `hako_master_create`/
+        // `hako_master_load` and lives for the process lifetime; the MASTER
+        // mutex guarantees no concurrent mutation while this borrow is held.
+        unsafe { &*self.data }
+    }
+
+    /// Mutable view of the leaked `HakoMasterData` wrapper.
+    ///
+    /// Takes `&self` (the slot is reached through `slot.as_ref()`) to mirror
+    /// the C++ `master_data_ptr->...` calls, where a shared pointer mutates
+    /// segment state that is logically guarded by the master lock rather than
+    /// by Rust's borrow checker. Exclusive access to the wrapper is provided by
+    /// the `MASTER` mutex; segment mutation across processes is serialised by
+    /// the master lock (same contract as the C++ `shared_ptr`).
+    // Intentional `&self` -> `&mut` seam: the exclusive borrow is guaranteed by
+    // the MASTER mutex guard held by the caller, not by Rust's aliasing rules.
+    #[allow(clippy::mut_from_ref)]
+    #[inline]
+    fn get_mut(&self) -> &mut HakoMasterData {
+        // SAFETY: see `get`; the MASTER mutex guard held by the caller makes
+        // this the only live mutable borrow of the wrapper.
+        unsafe { &mut *self.data }
+    }
+}
+
 static MASTER: Mutex<Option<MasterSlot>> = Mutex::new(None);
 
 fn lock_slot<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -147,10 +181,7 @@ pub unsafe extern "C" fn hako_master_load(shm_type: *const c_char) -> bool {
     let shm_type = unsafe { cstr_or(shm_type, "mmap") };
     let mut slot = lock_slot(&MASTER);
     if let Some(existing) = slot.as_ref() {
-        // SAFETY: `data` points at the leaked wrapper owned by this slot and
-        // no other FFI call mutates it while the slot mutex is held.
-        let data = unsafe { &mut *existing.data };
-        return data.load(shm_type).unwrap_or(false);
+        return existing.get_mut().load(shm_type).unwrap_or(false);
     }
     let mut data = Box::new(HakoMasterData::new());
     match data.load(shm_type) {
@@ -200,8 +231,7 @@ pub extern "C" fn hako_master_get_shm_type() -> *const c_char {
 pub extern "C" fn hako_master_set_asset_timeout_usec(timeout_usec: HakoTimeType) {
     let slot = lock_slot(&MASTER);
     if let Some(entry) = slot.as_ref() {
-        // SAFETY: exclusive access under the slot mutex (see `destroy`).
-        unsafe { (*entry.data).set_asset_timeout_usec(timeout_usec) };
+        entry.get_mut().set_asset_timeout_usec(timeout_usec);
     }
 }
 
@@ -210,8 +240,7 @@ pub extern "C" fn hako_master_set_asset_timeout_usec(timeout_usec: HakoTimeType)
 pub extern "C" fn hako_master_lock() {
     let slot = lock_slot(&MASTER);
     if let Some(entry) = slot.as_ref() {
-        // SAFETY: exclusive access under the slot mutex (see `destroy`).
-        unsafe { (*entry.data).lock() };
+        entry.get_mut().lock();
     }
 }
 
@@ -220,8 +249,7 @@ pub extern "C" fn hako_master_lock() {
 pub extern "C" fn hako_master_unlock() {
     let slot = lock_slot(&MASTER);
     if let Some(entry) = slot.as_ref() {
-        // SAFETY: exclusive access under the slot mutex (see `destroy`).
-        unsafe { (*entry.data).unlock() };
+        entry.get_mut().unlock();
     }
 }
 
@@ -232,8 +260,7 @@ pub extern "C" fn hako_master_unlock() {
 pub extern "C" fn hako_master_is_locked() -> bool {
     let slot = lock_slot(&MASTER);
     match slot.as_ref() {
-        // SAFETY: read-only access under the slot mutex (see `destroy`).
-        Some(entry) => unsafe { (*entry.data).is_locked() },
+        Some(entry) => entry.get().is_locked(),
         None => false,
     }
 }
@@ -246,9 +273,7 @@ pub extern "C" fn hako_master_get_master_pid() -> u32 {
     let slot = lock_slot(&MASTER);
     match slot.as_ref() {
         Some(entry) => {
-            // SAFETY: read-only access under the slot mutex; `is_attached`
-            // guarantees the mapped struct is live before the deref inside.
-            let data = unsafe { &*entry.data };
+            let data = entry.get();
             if data.is_attached() {
                 data.get_master_pid()
             } else {
@@ -267,8 +292,7 @@ pub extern "C" fn hako_master_ref_time() -> *mut HakoTimeSetType {
     let slot = lock_slot(&MASTER);
     match slot.as_ref() {
         Some(entry) => {
-            // SAFETY: exclusive access under the slot mutex (see `destroy`).
-            let data = unsafe { &mut *entry.data };
+            let data = entry.get_mut();
             if data.is_attached() {
                 data.ref_time_nolock() as *mut HakoTimeSetType
             } else {
@@ -307,8 +331,7 @@ pub unsafe extern "C" fn hako_master_add_log(
     let Some(entry) = slot.as_ref() else {
         return;
     };
-    // SAFETY: read-only access under the slot mutex (see `destroy`).
-    let data = unsafe { &*entry.data };
+    let data = entry.get();
     if !data.is_attached() {
         return;
     }
@@ -331,8 +354,7 @@ pub extern "C" fn hako_trigger_pdu_data_load() {
     let Some(entry) = slot.as_ref() else {
         return;
     };
-    // SAFETY: exclusive access under the slot mutex (see `destroy`).
-    let data = unsafe { &mut *entry.data };
+    let data = entry.get_mut();
     if !data.is_attached() {
         return;
     }
@@ -356,8 +378,7 @@ pub unsafe extern "C" fn hako_pdu_get_channel(
     let Some(entry) = slot.as_ref() else {
         return -1;
     };
-    // SAFETY: exclusive access under the slot mutex (see `destroy`).
-    let data = unsafe { &mut *entry.data };
+    let data = entry.get_mut();
     if !data.is_attached() {
         return -1;
     }
@@ -381,8 +402,7 @@ pub unsafe extern "C" fn hako_pdu_create_lchannel(
     let Some(entry) = slot.as_ref() else {
         return false;
     };
-    // SAFETY: exclusive access under the slot mutex (see `destroy`).
-    let data = unsafe { &mut *entry.data };
+    let data = entry.get_mut();
     if !data.is_attached() {
         return false;
     }
@@ -398,8 +418,7 @@ pub extern "C" fn hako_pdu_is_created() -> bool {
     let Some(entry) = slot.as_ref() else {
         return false;
     };
-    // SAFETY: exclusive access under the slot mutex (see `destroy`).
-    let data = unsafe { &mut *entry.data };
+    let data = entry.get_mut();
     if !data.is_attached() {
         return false;
     }
@@ -421,8 +440,7 @@ pub unsafe extern "C" fn hako_pdu_write(
     let Some(entry) = slot.as_ref() else {
         return false;
     };
-    // SAFETY: exclusive access under the slot mutex (see `destroy`).
-    let data = unsafe { &mut *entry.data };
+    let data = entry.get_mut();
     if !data.is_attached() {
         return false;
     }
@@ -445,8 +463,7 @@ pub unsafe extern "C" fn hako_pdu_read(
     let Some(entry) = slot.as_ref() else {
         return false;
     };
-    // SAFETY: exclusive access under the slot mutex (see `destroy`).
-    let data = unsafe { &mut *entry.data };
+    let data = entry.get_mut();
     if !data.is_attached() {
         return false;
     }
@@ -468,8 +485,7 @@ pub unsafe extern "C" fn hako_pdu_read_for_external(
     let Some(entry) = slot.as_ref() else {
         return false;
     };
-    // SAFETY: exclusive access under the slot mutex (see `destroy`).
-    let data = unsafe { &mut *entry.data };
+    let data = entry.get_mut();
     if !data.is_attached() {
         return false;
     }
@@ -486,8 +502,7 @@ pub extern "C" fn hako_pdu_read_spin_lock(asset_id: i32, channel_id: i32) -> boo
     let Some(entry) = slot.as_ref() else {
         return false;
     };
-    // SAFETY: exclusive access under the slot mutex (see `destroy`).
-    let data = unsafe { &mut *entry.data };
+    let data = entry.get_mut();
     if !data.is_attached() {
         return false;
     }
@@ -502,8 +517,7 @@ pub extern "C" fn hako_pdu_read_spin_unlock(asset_id: i32, channel_id: i32) -> b
     let Some(entry) = slot.as_ref() else {
         return false;
     };
-    // SAFETY: exclusive access under the slot mutex (see `destroy`).
-    let data = unsafe { &mut *entry.data };
+    let data = entry.get_mut();
     if !data.is_attached() {
         return false;
     }
@@ -524,8 +538,7 @@ pub unsafe extern "C" fn hako_master_get_asset_id_nolock(name: *const c_char) ->
     let Some(entry) = slot.as_ref() else {
         return -1;
     };
-    // SAFETY: read-only access under the slot mutex (see `destroy`).
-    let data = unsafe { &*entry.data };
+    let data = entry.get();
     if !data.is_attached() {
         return -1;
     }
@@ -544,8 +557,7 @@ pub extern "C" fn hako_master_ref_state_nolock() -> i32 {
     let Some(entry) = slot.as_ref() else {
         return -1;
     };
-    // SAFETY: exclusive access under the slot mutex (see `destroy`).
-    let data = unsafe { &mut *entry.data };
+    let data = entry.get_mut();
     if !data.is_attached() {
         return -1;
     }
