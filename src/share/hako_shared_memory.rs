@@ -96,6 +96,31 @@ impl HakoSharedMemory {
         }
     }
 
+    /// Shared view of the meta header at the base of the mapped region.
+    ///
+    /// The single read accessor for the mmap header, so the raw mapping base
+    /// pointer is dereferenced exactly here. Returns `None` when nothing is
+    /// mapped. Every mapping covers at least
+    /// [`SHARED_MEMORY_META_HEADER_SIZE`] bytes (`create_memory` maps
+    /// header+payload; `load_memory` rejects a shorter file before mapping),
+    /// and an mmap base is page-aligned, so a header reference at offset 0 is
+    /// in-bounds and correctly aligned.
+    #[inline]
+    fn header(&self) -> Option<&SharedMemoryMetaDataType> {
+        let base = self.mmap.as_ref()?.as_ptr();
+        // SAFETY: `base` is a live, page-aligned mapping of at least the
+        // header size, so the `SharedMemoryMetaDataType` at offset 0 is valid.
+        Some(unsafe { &*(base as *const SharedMemoryMetaDataType) })
+    }
+
+    /// Mutable view of the meta header (see [`Self::header`] for validity).
+    #[inline]
+    fn header_mut(&mut self) -> Option<&mut SharedMemoryMetaDataType> {
+        let base = self.mmap.as_mut()?.as_mut_ptr();
+        // SAFETY: see [`Self::header`].
+        Some(unsafe { &mut *(base as *mut SharedMemoryMetaDataType) })
+    }
+
     pub fn create_memory(&mut self, id: i32, size: usize) -> Result<i32, std::io::Error> {
         let path = mmap_segment_path(id)?;
         self.path = path.clone();
@@ -127,14 +152,14 @@ impl HakoSharedMemory {
         self.sem_id = sem_id;
 
         // Stamp the meta header so the C++ conductor (and any other Rust
-        // backend) can validate the file.
-        let metap = self.mmap.as_mut().unwrap().as_mut_ptr() as *mut SharedMemoryMetaDataType;
-        unsafe {
-            (*metap).magic = HAKO_SHM_MAGIC;
-            (*metap).version = HAKO_SHM_LAYOUT_VERSION;
-            (*metap).shm_id = -1;
-            (*metap).sem_id = sem_id;
-            (*metap).data_size = size as u64;
+        // backend) can validate the file. The header accessor centralises the
+        // raw-pointer deref (see `header_mut`).
+        if let Some(header) = self.header_mut() {
+            header.magic = HAKO_SHM_MAGIC;
+            header.version = HAKO_SHM_LAYOUT_VERSION;
+            header.shm_id = -1;
+            header.sem_id = sem_id;
+            header.data_size = size as u64;
         }
 
         Ok(id)
@@ -169,49 +194,56 @@ impl HakoSharedMemory {
         let mmap = unsafe { MmapMut::map_mut(&file)? };
         self.mmap = Some(mmap);
 
-        let base = self.mmap.as_mut().unwrap().as_mut_ptr();
-        let metap = base as *mut SharedMemoryMetaDataType;
-
-        // Validate the meta header so a corrupt / mismatched backing file
-        // (e.g. from a different core version) fails fast instead of being
-        // interpreted as master data. The C++ conductor writes this header, so
-        // a file lacking it is not ours.
-        unsafe {
-            if (*metap).magic != HAKO_SHM_MAGIC {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "hako_shared_memory: magic mismatch key={id} magic=0x{:x} expected=0x{:x}",
-                        (*metap).magic, HAKO_SHM_MAGIC
-                    ),
-                ));
-            }
-            if (*metap).version != HAKO_SHM_LAYOUT_VERSION {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "hako_shared_memory: version mismatch key={id} version={} expected={}",
-                        (*metap).version, HAKO_SHM_LAYOUT_VERSION
-                    ),
-                ));
-            }
-            if (*metap).data_size as usize != size {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "hako_shared_memory: data_size mismatch key={id} data_size={} requested={}",
-                        (*metap).data_size, size
-                    ),
-                ));
-            }
-            // Read back the sem_id stamped by the creator (C++ conductor or a
-            // prior Rust create_memory) so lock_memory/unlock_memory take the
-            // same flock-based master lock. Mirrors C++ load_memory_shmid,
-            // which stores `info.sem_id = metap->sem_id`.
-            self.sem_id = (*metap).sem_id;
+        // Validate the meta header via the accessor so a corrupt / mismatched
+        // backing file (e.g. from a different core version) fails fast instead
+        // of being interpreted as master data. The C++ conductor writes this
+        // header, so a file lacking it is not ours. Capture the fields before
+        // touching `self`: the header borrow must end before we write `sem_id`.
+        let (found_magic, found_version, found_data_size, found_sem_id) = {
+            let header = self.header().expect("mmap mapped just above");
+            (
+                header.magic,
+                header.version,
+                header.data_size,
+                header.sem_id,
+            )
+        };
+        if found_magic != HAKO_SHM_MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "hako_shared_memory: magic mismatch key={id} magic=0x{:x} expected=0x{:x}",
+                    found_magic, HAKO_SHM_MAGIC
+                ),
+            ));
         }
+        if found_version != HAKO_SHM_LAYOUT_VERSION {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "hako_shared_memory: version mismatch key={id} version={} expected={}",
+                    found_version, HAKO_SHM_LAYOUT_VERSION
+                ),
+            ));
+        }
+        if found_data_size as usize != size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "hako_shared_memory: data_size mismatch key={id} data_size={} requested={}",
+                    found_data_size, size
+                ),
+            ));
+        }
+        // Read back the sem_id stamped by the creator (C++ conductor or a prior
+        // Rust create_memory) so lock_memory/unlock_memory take the same
+        // flock-based master lock. Mirrors C++ load_memory_shmid, which stores
+        // `info.sem_id = metap->sem_id`.
+        self.sem_id = found_sem_id;
 
-        // The payload region begins after the 32-byte meta header.
+        // The payload region begins after the meta header. `byte_add` is raw
+        // pointer arithmetic on the live mapping, not a header deref.
+        let base = self.mmap.as_mut().unwrap().as_mut_ptr();
         Ok(unsafe { base.byte_add(SHARED_MEMORY_PAYLOAD_OFFSET) })
     }
 
