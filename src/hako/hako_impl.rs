@@ -10,7 +10,6 @@
 use std::sync::OnceLock;
 
 use crate::data::hako_master_data::HakoMasterData;
-use crate::hako::core::context::hako_context::HakoContext;
 use crate::hako::hako_asset_impl::HakoAssetControllerImpl;
 use crate::hako::hako_master_impl::HakoMasterControllerImpl;
 use crate::hako::hako_simevent_impl::HakoSimulationEventController;
@@ -51,14 +50,23 @@ pub fn init() -> bool {
     match &config.param {
         None => {
             println!("WARN: hako::init() can not find cpp_core_config.json");
-            let _ = data.init("shm");
+            if let Err(err) = data.init("shm") {
+                // Without an attached segment every later accessor would
+                // dereference a null `master_datap`; fail the init instead of
+                // registering a half-initialised handle.
+                eprintln!("ERROR: hako::init() failed to create master data segment: {err}");
+                return false;
+            }
         }
         Some(param) => {
             let shm_type = param
                 .get("shm_type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("shm");
-            let _ = data.init(shm_type);
+            if let Err(err) = data.init(shm_type) {
+                eprintln!("ERROR: hako::init() failed to create master data segment: {err}");
+                return false;
+            }
             if param
                 .get("asset_timeout_usec")
                 .and_then(|v| v.as_number())
@@ -90,15 +98,11 @@ pub fn init() -> bool {
 /// Rust port of `hako::destroy()`. Mirrors the C++ pid-guard: only the process
 /// that created the master-data segment may destroy it.
 pub fn destroy() {
-    let context = HakoContext::new();
-    if let Some(data) = MASTER_DATA.get() {
-        if !context.is_same_pid(data.get_master_pid() as crate::types::hako_osdeps::PidType) {}
-        // The shared-memory mapping stays mapped (the C++ counterpart leaks it
-        // too). The owning `Box` stays owned by the OnceLock (immutable once
-        // set); re-init simply reuses the same process-lifetime handle.
-    }
-    // OnceLocks are immutable once set and can never be reset; the C++ code's
-    // re-init path relies on that same process-lifetime semantics.
+    // The shared-memory mapping stays mapped (the C++ counterpart leaks it
+    // too). The owning `Box` stays owned by the OnceLock (immutable once
+    // set); re-init simply reuses the same process-lifetime handle. The C++
+    // pid guard is intentionally not enforced here: the OnceLock can never
+    // be reset, so there is nothing for a non-master process to destroy.
 }
 
 /// Create (once) the master controller.
