@@ -44,8 +44,8 @@ pub const SHARED_MEMORY_PAYLOAD_OFFSET: usize = 24;
 /// no further offset, so `mmap-0xff.bin` (ID_0) and `mmap-0x100.bin` (ID_1).
 fn mmap_segment_path(id: i32) -> Result<String, std::io::Error> {
     let key = id;
-    let core_mmap_path = crate::hako::utils::hako_config_loader::core_mmap_path()
-        .map_err(std::io::Error::other)?;
+    let core_mmap_path =
+        crate::hako::utils::hako_config_loader::core_mmap_path().map_err(std::io::Error::other)?;
     Ok(format!(
         "{}/mmap-0x{key:x}.bin",
         core_mmap_path,
@@ -134,7 +134,11 @@ impl HakoSharedMemory {
         // the asset processes still hold this segment mapped; truncating it out
         // from under them would fault their live mapping (SIGBUS). The caller
         // (`HakoPduData::create`) zeroes the payload in place instead.
-        let file = OpenOptions::new().read(true).write(true).create(true).open(&path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)?;
         if file.metadata()?.len() < total_size as u64 {
             file.set_len(total_size as u64)?;
         }
@@ -170,10 +174,7 @@ impl HakoSharedMemory {
         self.path = path.clone();
         self.size = size;
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
 
         // A destroyed (truncated) or half-written backing file maps fine but
         // faults on first touch (SIGBUS). Reject a file that cannot even hold
@@ -364,10 +365,7 @@ mod tests {
         let mut shmem = HakoSharedMemory::new();
         shmem.create_memory(id, 1024).expect("create_memory");
         let err = shmem.load_memory(id, 4096).unwrap_err();
-        assert!(
-            err.to_string().contains("data_size mismatch"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("data_size mismatch"), "got: {err}");
 
         shmem.destroy_memory(id).expect("destroy_memory");
     }

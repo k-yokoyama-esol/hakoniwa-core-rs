@@ -1,12 +1,14 @@
 //! PDU data structures and management
 
-use crate::data::hako_master_data::HakoPduMetaDataType;
-use crate::types::hako_types::{HakoPduChannelIdType, HakoAssetIdType};
-use crate::config::{HAKO_PDU_CHANNEL_MAX, HAKO_DATA_MAX_ASSET_NUM, HAKO_FIXED_STRLEN_MAX, HAKO_SHARED_MEMORY_ID_1};
+use crate::config::{
+    HAKO_DATA_MAX_ASSET_NUM, HAKO_FIXED_STRLEN_MAX, HAKO_PDU_CHANNEL_MAX, HAKO_SHARED_MEMORY_ID_1,
+};
 use crate::data::hako_base_data::HakoTimeModeType;
+use crate::data::hako_master_data::HakoPduMetaDataType;
 use crate::hako::utils::hako_string::hako_string2fixed;
 use crate::share::hako_sem_flock::{hako_flock_acquire, hako_flock_create, HakoFlockObject};
 use crate::share::hako_shared_memory::HakoSharedMemory;
+use crate::types::hako_types::{HakoAssetIdType, HakoPduChannelIdType};
 
 use std::cmp::min;
 use std::ptr;
@@ -304,7 +306,10 @@ impl HakoPduData {
             return false;
         }
         if self.meta().channel[new_channel_id].size == 0 {
-            let _ = hako_string2fixed(robo_name, &mut self.meta_mut().channel_map[new_channel_id].robo_name);
+            let _ = hako_string2fixed(
+                robo_name,
+                &mut self.meta_mut().channel_map[new_channel_id].robo_name,
+            );
             self.meta_mut().channel_map[new_channel_id].logical_channel_id = channel_id;
             self.meta_mut().channel[new_channel_id].size = size as u64;
             self.rebuild_channel_index();
@@ -317,7 +322,11 @@ impl HakoPduData {
     /// Resolve a logical channel id to its real index, caching the result.
     ///
     /// Rust port of the C++ `get_pdu_channel()`.
-    pub fn get_pdu_channel(&self, robo_name: &str, channel_id: HakoPduChannelIdType) -> HakoPduChannelIdType {
+    pub fn get_pdu_channel(
+        &self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+    ) -> HakoPduChannelIdType {
         {
             let guard = self.channel_cache.lock().unwrap();
             if let Some(&idx) = guard.map.get(&(robo_name.to_string(), channel_id)) {
@@ -342,8 +351,7 @@ impl HakoPduData {
             }
             // `.data` is a fixed C-string array member, so it can never
             // be null; only the byte comparison is meaningful.
-            if robo_name.as_bytes()[..len] != entry.robo_name.data[..len]
-            {
+            if robo_name.as_bytes()[..len] != entry.robo_name.data[..len] {
                 continue;
             }
             let mut guard = self.channel_cache.lock().unwrap();
@@ -572,7 +580,11 @@ impl HakoPduData {
     /// Whether `channel_id` is dirty relative to `asset_id`'s last read version.
     ///
     /// Rust port of the C++ `is_pdu_dirty()`.
-    pub fn is_pdu_dirty(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType) -> bool {
+    pub fn is_pdu_dirty(
+        &self,
+        asset_id: HakoAssetIdType,
+        channel_id: HakoPduChannelIdType,
+    ) -> bool {
         if self.pdu_meta_data.is_null() {
             return false;
         }
@@ -581,10 +593,12 @@ impl HakoPduData {
         }
         let read_ver = shm_u32!(ptr::addr_of!(
             self.meta_mut().atomic_pdu_read_version[asset_id as usize][channel_id as usize]
-        )).load(Ordering::Acquire);
+        ))
+        .load(Ordering::Acquire);
         let write_ver = shm_u32!(ptr::addr_of!(
             self.meta_mut().atomic_pdu_write_version[channel_id as usize]
-        )).load(Ordering::Acquire);
+        ))
+        .load(Ordering::Acquire);
         read_ver != write_ver
     }
 
@@ -594,13 +608,17 @@ impl HakoPduData {
     fn is_pdu_rbusy(&self, channel_id: HakoPduChannelIdType) -> bool {
         if shm_bool!(ptr::addr_of!(
             self.meta_mut().atomic_is_rbusy_for_external[channel_id as usize]
-        )).load(Ordering::Acquire) {
+        ))
+        .load(Ordering::Acquire)
+        {
             return true;
         }
         for i in 0..HAKO_DATA_MAX_ASSET_NUM {
             if shm_bool!(ptr::addr_of!(
                 self.meta_mut().atomic_is_rbusy[i][channel_id as usize]
-            )).load(Ordering::Acquire) {
+            ))
+            .load(Ordering::Acquire)
+            {
                 return true;
             }
         }
@@ -613,28 +631,37 @@ impl HakoPduData {
     fn is_pdu_wbusy(&self, channel_id: HakoPduChannelIdType) -> bool {
         shm_bool!(ptr::addr_of!(
             self.meta_mut().atomic_is_wbusy[channel_id as usize]
-        )).load(Ordering::Acquire)
+        ))
+        .load(Ordering::Acquire)
     }
 
     #[inline]
     fn set_pdu_wbusy_status(&self, channel_id: HakoPduChannelIdType, busy: bool) {
         shm_bool!(ptr::addr_of!(
             self.meta_mut().atomic_is_wbusy[channel_id as usize]
-        )).store(busy, Ordering::Release);
+        ))
+        .store(busy, Ordering::Release);
     }
 
     #[inline]
-    fn set_pdu_rbusy_status(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType, busy: bool) {
+    fn set_pdu_rbusy_status(
+        &self,
+        asset_id: HakoAssetIdType,
+        channel_id: HakoPduChannelIdType,
+        busy: bool,
+    ) {
         shm_bool!(ptr::addr_of!(
             self.meta_mut().atomic_is_rbusy[asset_id as usize][channel_id as usize]
-        )).store(busy, Ordering::Release);
+        ))
+        .store(busy, Ordering::Release);
     }
 
     #[inline]
     fn set_pdu_rbusy_status_for_external(&self, channel_id: HakoPduChannelIdType, busy: bool) {
         shm_bool!(ptr::addr_of!(
             self.meta_mut().atomic_is_rbusy_for_external[channel_id as usize]
-        )).store(busy, Ordering::Release);
+        ))
+        .store(busy, Ordering::Release);
     }
 
     /// Write `len` bytes into `channel_id` with the wbusy/rbusy handshake,
@@ -644,7 +671,12 @@ impl HakoPduData {
     // Public ABI method mirroring C++; marking `unsafe fn` would break the
     // in-crate call sites that pass validated pointers.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn write_pdu(&self, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool {
+    pub fn write_pdu(
+        &self,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *const u8,
+        len: usize,
+    ) -> bool {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
@@ -683,10 +715,12 @@ impl HakoPduData {
         }
         shm_bool!(ptr::addr_of!(
             self.meta_mut().atomic_is_dirty[channel_id as usize]
-        )).store(true, Ordering::Release);
+        ))
+        .store(true, Ordering::Release);
         shm_u32!(ptr::addr_of!(
             self.meta_mut().atomic_pdu_write_version[channel_id as usize]
-        )).fetch_add(1, Ordering::Release);
+        ))
+        .fetch_add(1, Ordering::Release);
         // IHakoAssetExtension::on_pdu_data_write: sets the recv-event
         // recv_flag that hako_asset_check_data_recv_event() observes.
         crate::data::hako_pdu_hooks::fire_on_pdu_data_write(channel_id);
@@ -701,7 +735,13 @@ impl HakoPduData {
     // Public ABI method mirroring C++; marking `unsafe fn` would break the
     // in-crate call sites that pass validated pointers.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn read_pdu(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool {
+    pub fn read_pdu(
+        &self,
+        asset_id: HakoAssetIdType,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *mut u8,
+        len: usize,
+    ) -> bool {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
@@ -735,10 +775,12 @@ impl HakoPduData {
         }
         let write_ver = shm_u32!(ptr::addr_of!(
             self.meta_mut().atomic_pdu_write_version[channel_id as usize]
-        )).load(Ordering::Acquire);
+        ))
+        .load(Ordering::Acquire);
         shm_u32!(ptr::addr_of!(
             self.meta_mut().atomic_pdu_read_version[asset_id as usize][channel_id as usize]
-        )).store(write_ver, Ordering::Release);
+        ))
+        .store(write_ver, Ordering::Release);
         self.set_pdu_rbusy_status(asset_id, channel_id, false);
         true
     }
@@ -750,7 +792,12 @@ impl HakoPduData {
     // Public ABI method mirroring C++; marking `unsafe fn` would break the
     // in-crate call sites that pass validated pointers.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn read_pdu_for_external(&self, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool {
+    pub fn read_pdu_for_external(
+        &self,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *mut u8,
+        len: usize,
+    ) -> bool {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
@@ -792,7 +839,11 @@ impl HakoPduData {
     /// the external slot. Spins (with the same backoff as `read_pdu`) until
     /// no writer holds the channel, so the caller can read the payload
     /// race-free, then must call [`Self::read_pdu_spin_unlock`].
-    pub fn read_pdu_spin_lock(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType) -> bool {
+    pub fn read_pdu_spin_lock(
+        &self,
+        asset_id: HakoAssetIdType,
+        channel_id: HakoPduChannelIdType,
+    ) -> bool {
         if self.pdu_meta_data.is_null() || !channel_in_bounds(channel_id) {
             return false;
         }
@@ -824,7 +875,11 @@ impl HakoPduData {
     /// Release the reader-busy flag taken by [`Self::read_pdu_spin_lock`].
     ///
     /// Rust port of the C++ `read_pdu_spin_unlock()`.
-    pub fn read_pdu_spin_unlock(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType) -> bool {
+    pub fn read_pdu_spin_unlock(
+        &self,
+        asset_id: HakoAssetIdType,
+        channel_id: HakoPduChannelIdType,
+    ) -> bool {
         if self.pdu_meta_data.is_null() || !channel_in_bounds(channel_id) {
             return false;
         }
@@ -895,7 +950,12 @@ impl HakoPduData {
     // dereference happens inside the guarded `unsafe` block below, after an
     // `is_null()` check.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn read_pdu_nolock(&self, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool {
+    pub fn read_pdu_nolock(
+        &self,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *mut u8,
+        len: usize,
+    ) -> bool {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
@@ -910,11 +970,7 @@ impl HakoPduData {
             let ch_size = self.meta_mut().channel[channel_id as usize].size as usize;
             let copy_len = min(len, ch_size);
             let off = self.meta_mut().channel[channel_id as usize].offset as usize;
-            ptr::copy_nonoverlapping(
-                self.pdu_.add(off),
-                pdu_data,
-                copy_len,
-            );
+            ptr::copy_nonoverlapping(self.pdu_.add(off), pdu_data, copy_len);
         }
         true
     }
@@ -927,7 +983,12 @@ impl HakoPduData {
     // dereference happens inside the guarded `unsafe` block below, after an
     // `is_null()` check.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn write_pdu_nolock(&self, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool {
+    pub fn write_pdu_nolock(
+        &self,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *const u8,
+        len: usize,
+    ) -> bool {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
@@ -942,11 +1003,7 @@ impl HakoPduData {
             let ch_size = self.meta_mut().channel[channel_id as usize].size as usize;
             let copy_len = min(len, ch_size);
             let off = self.meta_mut().channel[channel_id as usize].offset as usize;
-            ptr::copy_nonoverlapping(
-                pdu_data,
-                self.pdu_.add(off),
-                copy_len,
-            );
+            ptr::copy_nonoverlapping(pdu_data, self.pdu_.add(off), copy_len);
             let _ = *ptr::addr_of!(self.meta_mut().atomic_pdu_write_version[channel_id as usize]);
             let _ = *ptr::addr_of!(self.meta_mut().atomic_is_dirty[channel_id as usize]);
         }

@@ -30,7 +30,6 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use crate::config::*;
-use crate::hako_assert;
 use crate::hako::utils::hako_share::r#impl::hako_flock::{
     create_with_size as hako_flock_create_with_size, open as hako_flock_open, HakoFlockObject,
 };
@@ -43,13 +42,15 @@ use crate::hako::utils::hako_share::r#impl::hako_master_lock_helpers::{
 use crate::hako::utils::hako_share::r#impl::hako_process_identity::{
     hako_check_process_identity, HakoProcessIdentity, HakoProcessIdentityStatus,
 };
+use crate::hako_assert;
 
 const HAKO_SEM_INX_MASTER: usize = 0;
 const HAKO_SEM_INX_ASSETS: usize = 1;
 
 const MASTER_LOCK_MAGIC: u32 = 0x484B464Cu32; // 'H','A','K','F' (hako-flock)
 const MASTER_LOCK_VERSION: u16 = 1;
-const MASTER_LOCK_METADATA_OFFSET: u64 = (HAKO_CONFIG_MAX_SEM as u64) * mem::size_of::<i32>() as u64;
+const MASTER_LOCK_METADATA_OFFSET: u64 =
+    (HAKO_CONFIG_MAX_SEM as u64) * mem::size_of::<i32>() as u64;
 const MASTER_LOCK_FLOCK_SIZE: u64 =
     MASTER_LOCK_METADATA_OFFSET + mem::size_of::<master_lock_metadata>() as u64;
 const FLOCK_INITIALIZATION_WAIT_MS: u64 = 2000;
@@ -273,7 +274,9 @@ fn sleep_20ms() {
 // ============================================================================
 
 fn read_metadata(handle: &HakoFlockObject, metadata: &mut master_lock_metadata) -> bool {
-    if handle.size() < (MASTER_LOCK_METADATA_OFFSET + mem::size_of::<master_lock_metadata>() as u64) as usize {
+    if handle.size()
+        < (MASTER_LOCK_METADATA_OFFSET + mem::size_of::<master_lock_metadata>() as u64) as usize
+    {
         return false;
     }
     let mut bytes = vec![0u8; mem::size_of::<master_lock_metadata>()];
@@ -288,7 +291,8 @@ fn read_metadata(handle: &HakoFlockObject, metadata: &mut master_lock_metadata) 
 fn write_metadata(handle: &HakoFlockObject, metadata: &mut master_lock_metadata) -> bool {
     let checksum = metadata_checksum(metadata);
     metadata.checksum = checksum;
-    let bytes: &[u8; 48] = unsafe { std::mem::transmute::<&master_lock_metadata, &[u8; 48]>(metadata) };
+    let bytes: &[u8; 48] =
+        unsafe { std::mem::transmute::<&master_lock_metadata, &[u8; 48]>(metadata) };
     handle.write_bytes(MASTER_LOCK_METADATA_OFFSET as usize, bytes)
 }
 
@@ -351,7 +355,9 @@ fn inspect_locked(handle: &HakoFlockObject) -> MasterLockInspection {
         result.reason = "master lock owner metadata magic is incompatible".to_string();
         return result;
     }
-    if metadata.version != MASTER_LOCK_VERSION || metadata.size as usize != mem::size_of::<master_lock_metadata>() {
+    if metadata.version != MASTER_LOCK_VERSION
+        || metadata.size as usize != mem::size_of::<master_lock_metadata>()
+    {
         result.unknown_cause = MasterLockUnknownCause::Unsupported;
         result.reason = "master lock owner metadata version is incompatible".to_string();
         return result;

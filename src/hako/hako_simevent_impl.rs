@@ -14,17 +14,15 @@
 //! lifetime extends for the process, and its `notify()` path only touches
 //! master-data via the stored raw pointer.
 
-use crate::data::hako_master_data::HakoMasterData;
-use crate::data::hako_base_data::{HakoAssetEventType, HakoAssetType};
-use crate::hako::hako_asset_impl::HakoAssetControllerImpl;
-use crate::hako::core::rpc;
-use crate::types::hako_types::{
-    HakoAssetIdType, HakoPduChannelIdType, HakoSimulationStateType,
-};
 use crate::api::hako_asset::AssetController;
 use crate::api::hako_simevent::SimeventController;
-use crate::hako::log::add as hako_log;
 use crate::config::HAKO_DATA_MAX_ASSET_NUM;
+use crate::data::hako_base_data::{HakoAssetEventType, HakoAssetType};
+use crate::data::hako_master_data::HakoMasterData;
+use crate::hako::core::rpc;
+use crate::hako::hako_asset_impl::HakoAssetControllerImpl;
+use crate::hako::log::add as hako_log;
+use crate::types::hako_types::{HakoAssetIdType, HakoPduChannelIdType, HakoSimulationStateType};
 
 /// Simulation-event controller (mirrors `hako::HakoSimulationEventController`).
 pub struct HakoSimulationEventController {
@@ -64,7 +62,9 @@ impl HakoSimulationEventController {
         }
         // SAFETY: the `Option` field is guaranteed `Some` after the check above
         // and stays `Some` for the returned reference's lifetime.
-        self.asset_controller.as_deref_mut().expect("asset controller initialized")
+        self.asset_controller
+            .as_deref_mut()
+            .expect("asset controller initialized")
     }
 
     fn trigger_event(
@@ -153,21 +153,37 @@ impl SimeventController for HakoSimulationEventController {
 
     fn start(&mut self) -> bool {
         hako_log("INFO", file!(), line!(), "Simevent", "Event: Start");
-        self.trigger_event(HakoSimulationStateType::Stopped, HakoSimulationStateType::Runnable, HakoAssetEventType::Start)
+        self.trigger_event(
+            HakoSimulationStateType::Stopped,
+            HakoSimulationStateType::Runnable,
+            HakoAssetEventType::Start,
+        )
     }
 
     fn stop(&mut self) -> bool {
         hako_log("INFO", file!(), line!(), "Simevent", "Event: Stop");
-        self.trigger_event(HakoSimulationStateType::Running, HakoSimulationStateType::Stopping, HakoAssetEventType::Stop)
+        self.trigger_event(
+            HakoSimulationStateType::Running,
+            HakoSimulationStateType::Stopping,
+            HakoAssetEventType::Stop,
+        )
     }
 
     fn reset(&mut self) -> bool {
         hako_log("INFO", file!(), line!(), "Simevent", "Event: Reset");
         let state = *self.master().ref_state_nolock();
         if state == HakoSimulationStateType::Stopped {
-            self.trigger_event(HakoSimulationStateType::Stopped, HakoSimulationStateType::Resetting, HakoAssetEventType::Reset)
+            self.trigger_event(
+                HakoSimulationStateType::Stopped,
+                HakoSimulationStateType::Resetting,
+                HakoAssetEventType::Reset,
+            )
         } else if state == HakoSimulationStateType::Error {
-            self.trigger_event(HakoSimulationStateType::Error, HakoSimulationStateType::Stopped, HakoAssetEventType::Reset)
+            self.trigger_event(
+                HakoSimulationStateType::Error,
+                HakoSimulationStateType::Stopped,
+                HakoAssetEventType::Reset,
+            )
         } else {
             false
         }
@@ -177,20 +193,30 @@ impl SimeventController for HakoSimulationEventController {
         self.master().get_asset_names(asset_list);
     }
 
-    fn get_pdu_channel(&self, asset_name: &str, channel_id: HakoPduChannelIdType) -> HakoPduChannelIdType {
-        self.master().get_pdu_data().get_pdu_channel(asset_name, channel_id)
+    fn get_pdu_channel(
+        &self,
+        asset_name: &str,
+        channel_id: HakoPduChannelIdType,
+    ) -> HakoPduChannelIdType {
+        self.master()
+            .get_pdu_data()
+            .get_pdu_channel(asset_name, channel_id)
     }
 
     fn write_pdu(&self, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool {
         // Mirror the C++ reference: the nolock accessors lazily attach the
         // payload region (load(false)) when pdu_ is still null.
         self.master().get_pdu_data_mut().ensure_loaded();
-        self.master().get_pdu_data().write_pdu_nolock(channel_id, pdu_data, len)
+        self.master()
+            .get_pdu_data()
+            .write_pdu_nolock(channel_id, pdu_data, len)
     }
 
     fn read_pdu(&self, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool {
         self.master().get_pdu_data_mut().ensure_loaded();
-        self.master().get_pdu_data().read_pdu_nolock(channel_id, pdu_data, len)
+        self.master()
+            .get_pdu_data()
+            .read_pdu_nolock(channel_id, pdu_data, len)
     }
 
     fn pdu_size(&self, channel_id: HakoPduChannelIdType) -> usize {
@@ -232,14 +258,23 @@ impl HakoSimulationEventController {
         self.master().unlock();
 
         if !error_assets.is_empty() {
-            let _ = self.trigger_event(HakoSimulationStateType::Any, HakoSimulationStateType::Error, HakoAssetEventType::Error);
+            let _ = self.trigger_event(
+                HakoSimulationStateType::Any,
+                HakoSimulationStateType::Error,
+                HakoAssetEventType::Error,
+            );
         }
 
         for asset_id in error_assets {
             if let Some(entry) = self.master().get_asset(asset_id) {
                 let asset_name = crate::hako::utils::hako_string::hako_fixed2string(&entry.name);
-                hako_log("ERROR", file!(), line!(), "Simevent",
-                    &format!("asset[{asset_name}] timeout"));
+                hako_log(
+                    "ERROR",
+                    file!(),
+                    line!(),
+                    "Simevent",
+                    &format!("asset[{asset_name}] timeout"),
+                );
                 self.asset_controller().asset_unregister(&asset_name);
             }
         }
@@ -274,7 +309,9 @@ impl HakoSimulationEventController {
             HakoSimulationStateType::Runnable if self.master().is_all_feedback_nolock() => {
                 *self.master().ref_state_nolock() = HakoSimulationStateType::Running;
             }
-            HakoSimulationStateType::Stopping | HakoSimulationStateType::Resetting if self.master().is_all_feedback_nolock() => {
+            HakoSimulationStateType::Stopping | HakoSimulationStateType::Resetting
+                if self.master().is_all_feedback_nolock() =>
+            {
                 *self.master().ref_state_nolock() = HakoSimulationStateType::Stopped;
             }
             _ => {}
@@ -298,8 +335,13 @@ impl HakoSimulationEventController {
                 && self.master().is_asset_timeout_nolock(id)
             {
                 let state = *self.master().ref_state_nolock();
-                hako_log("ERROR", file!(), line!(), "Simevent",
-                    &format!("ERROR: timeout asset_id={id} stated={state:?}"));
+                hako_log(
+                    "ERROR",
+                    file!(),
+                    line!(),
+                    "Simevent",
+                    &format!("ERROR: timeout asset_id={id} stated={state:?}"),
+                );
                 error_assets.push(id);
             }
         }

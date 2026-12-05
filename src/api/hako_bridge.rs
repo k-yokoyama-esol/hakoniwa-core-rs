@@ -47,11 +47,11 @@
 // `Asset` opaque types can be `#[repr(transparent)]` wrappers around them.
 pub mod bridge {
     pub use crate::hako::hako_asset_impl::HakoAssetControllerImpl;
-    pub use crate::hako::hako_master_impl::HakoMasterControllerImpl;
-    pub use crate::hako::hako_simevent_impl::HakoSimulationEventController;
     pub use crate::hako::hako_impl::{
         create_asset_controller, create_master, get_simevent_controller,
     };
+    pub use crate::hako::hako_master_impl::HakoMasterControllerImpl;
+    pub use crate::hako::hako_simevent_impl::HakoSimulationEventController;
 }
 
 use crate::api::hako_asset::AssetCallbacks;
@@ -122,8 +122,18 @@ mod ffi {
         fn simevent_reset(simevent: &mut Simevent) -> bool;
         fn simevent_assets(simevent: &Simevent, assets: &mut Vec<String>);
         fn simevent_get_pdu_channel(simevent: &Simevent, asset_name: &str, channel_id: i32) -> i32;
-        unsafe fn simevent_write_pdu(simevent: &Simevent, channel_id: i32, pdu_data: *const u8, len: usize) -> bool;
-        unsafe fn simevent_read_pdu(simevent: &Simevent, channel_id: i32, pdu_data: *mut u8, len: usize) -> bool;
+        unsafe fn simevent_write_pdu(
+            simevent: &Simevent,
+            channel_id: i32,
+            pdu_data: *const u8,
+            len: usize,
+        ) -> bool;
+        unsafe fn simevent_read_pdu(
+            simevent: &Simevent,
+            channel_id: i32,
+            pdu_data: *mut u8,
+            len: usize,
+        ) -> bool;
         fn simevent_pdu_size(simevent: &Simevent, channel_id: i32) -> usize;
         fn simevent_print_master_data(simevent: &mut Simevent);
         fn simevent_print_memory_log(simevent: &mut Simevent);
@@ -142,15 +152,63 @@ mod ffi {
         fn asset_stop_feedback(asset: &mut Asset, asset_name: &str, is_ok: bool) -> bool;
         fn asset_reset_feedback(asset: &mut Asset, asset_name: &str, is_ok: bool) -> bool;
         fn asset_create_pdu_channel(asset: &mut Asset, channel_id: i32, pdu_size: usize) -> bool;
-        fn asset_create_pdu_lchannel(asset: &mut Asset, robo_name: &str, channel_id: i32, pdu_size: usize) -> bool;
+        fn asset_create_pdu_lchannel(
+            asset: &mut Asset,
+            robo_name: &str,
+            channel_id: i32,
+            pdu_size: usize,
+        ) -> bool;
         fn asset_get_pdu_channel(asset: &Asset, robo_name: &str, channel_id: i32) -> i32;
-        fn asset_is_pdu_dirty(asset: &Asset, asset_name: &str, robo_name: &str, channel_id: i32) -> bool;
-        unsafe fn asset_write_pdu(asset: &Asset, asset_name: &str, robo_name: &str, channel_id: i32, pdu_data: *const u8, len: usize) -> bool;
-        unsafe fn asset_write_pdu_for_external(asset: &Asset, robo_name: &str, channel_id: i32, pdu_data: *const u8, len: usize) -> bool;
-        unsafe fn asset_read_pdu(asset: &Asset, asset_name: &str, robo_name: &str, channel_id: i32, pdu_data: *mut u8, len: usize) -> bool;
-        unsafe fn asset_read_pdu_for_external(asset: &Asset, robo_name: &str, channel_id: i32, pdu_data: *mut u8, len: usize) -> bool;
-        unsafe fn asset_write_pdu_nolock(asset: &Asset, robo_name: &str, channel_id: i32, pdu_data: *const u8, len: usize) -> bool;
-        unsafe fn asset_read_pdu_nolock(asset: &Asset, robo_name: &str, channel_id: i32, pdu_data: *mut u8, len: usize) -> bool;
+        fn asset_is_pdu_dirty(
+            asset: &Asset,
+            asset_name: &str,
+            robo_name: &str,
+            channel_id: i32,
+        ) -> bool;
+        unsafe fn asset_write_pdu(
+            asset: &Asset,
+            asset_name: &str,
+            robo_name: &str,
+            channel_id: i32,
+            pdu_data: *const u8,
+            len: usize,
+        ) -> bool;
+        unsafe fn asset_write_pdu_for_external(
+            asset: &Asset,
+            robo_name: &str,
+            channel_id: i32,
+            pdu_data: *const u8,
+            len: usize,
+        ) -> bool;
+        unsafe fn asset_read_pdu(
+            asset: &Asset,
+            asset_name: &str,
+            robo_name: &str,
+            channel_id: i32,
+            pdu_data: *mut u8,
+            len: usize,
+        ) -> bool;
+        unsafe fn asset_read_pdu_for_external(
+            asset: &Asset,
+            robo_name: &str,
+            channel_id: i32,
+            pdu_data: *mut u8,
+            len: usize,
+        ) -> bool;
+        unsafe fn asset_write_pdu_nolock(
+            asset: &Asset,
+            robo_name: &str,
+            channel_id: i32,
+            pdu_data: *const u8,
+            len: usize,
+        ) -> bool;
+        unsafe fn asset_read_pdu_nolock(
+            asset: &Asset,
+            robo_name: &str,
+            channel_id: i32,
+            pdu_data: *mut u8,
+            len: usize,
+        ) -> bool;
         fn asset_notify_read_pdu_done(asset: &Asset, asset_name: &str);
         fn asset_notify_write_pdu_done(asset: &Asset, asset_name: &str);
         fn asset_is_pdu_sync_mode(asset: &Asset, asset_name: &str) -> bool;
@@ -328,7 +386,12 @@ fn simevent_get_pdu_channel(simevent: &Simevent, asset_name: &str, channel_id: i
     simevent.get().get_pdu_channel(asset_name, channel_id)
 }
 
-fn simevent_write_pdu(simevent: &Simevent, channel_id: i32, pdu_data: *const u8, len: usize) -> bool {
+fn simevent_write_pdu(
+    simevent: &Simevent,
+    channel_id: i32,
+    pdu_data: *const u8,
+    len: usize,
+) -> bool {
     simevent.get().write_pdu(channel_id, pdu_data, len)
 }
 
@@ -403,19 +466,16 @@ fn asset_create_pdu_lchannel(
     channel_id: i32,
     pdu_size: usize,
 ) -> bool {
-    asset.get_mut().create_pdu_lchannel(robo_name, channel_id, pdu_size)
+    asset
+        .get_mut()
+        .create_pdu_lchannel(robo_name, channel_id, pdu_size)
 }
 
 fn asset_get_pdu_channel(asset: &Asset, robo_name: &str, channel_id: i32) -> i32 {
     asset.get().get_pdu_channel(robo_name, channel_id)
 }
 
-fn asset_is_pdu_dirty(
-    asset: &Asset,
-    asset_name: &str,
-    robo_name: &str,
-    channel_id: i32,
-) -> bool {
+fn asset_is_pdu_dirty(asset: &Asset, asset_name: &str, robo_name: &str, channel_id: i32) -> bool {
     asset.get().is_pdu_dirty(asset_name, robo_name, channel_id)
 }
 
@@ -427,7 +487,9 @@ fn asset_write_pdu(
     pdu_data: *const u8,
     len: usize,
 ) -> bool {
-    asset.get().write_pdu(asset_name, robo_name, channel_id, pdu_data, len)
+    asset
+        .get()
+        .write_pdu(asset_name, robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_write_pdu_for_external(
@@ -437,7 +499,9 @@ fn asset_write_pdu_for_external(
     pdu_data: *const u8,
     len: usize,
 ) -> bool {
-    asset.get().write_pdu_for_external(robo_name, channel_id, pdu_data, len)
+    asset
+        .get()
+        .write_pdu_for_external(robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_read_pdu(
@@ -448,7 +512,9 @@ fn asset_read_pdu(
     pdu_data: *mut u8,
     len: usize,
 ) -> bool {
-    asset.get().read_pdu(asset_name, robo_name, channel_id, pdu_data, len)
+    asset
+        .get()
+        .read_pdu(asset_name, robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_read_pdu_for_external(
@@ -458,7 +524,9 @@ fn asset_read_pdu_for_external(
     pdu_data: *mut u8,
     len: usize,
 ) -> bool {
-    asset.get().read_pdu_for_external(robo_name, channel_id, pdu_data, len)
+    asset
+        .get()
+        .read_pdu_for_external(robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_write_pdu_nolock(
@@ -468,7 +536,9 @@ fn asset_write_pdu_nolock(
     pdu_data: *const u8,
     len: usize,
 ) -> bool {
-    asset.get().write_pdu_nolock(robo_name, channel_id, pdu_data, len)
+    asset
+        .get()
+        .write_pdu_nolock(robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_read_pdu_nolock(
@@ -478,7 +548,9 @@ fn asset_read_pdu_nolock(
     pdu_data: *mut u8,
     len: usize,
 ) -> bool {
-    asset.get().read_pdu_nolock(robo_name, channel_id, pdu_data, len)
+    asset
+        .get()
+        .read_pdu_nolock(robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_notify_read_pdu_done(asset: &Asset, asset_name: &str) {

@@ -1,2 +1,2 @@
-pub mod hako_types;
 pub mod hako_osdeps;
+pub mod hako_types;

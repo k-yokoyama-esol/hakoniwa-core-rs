@@ -42,7 +42,10 @@ pub struct HakoFlockWaitError {
 
 impl HakoFlockWaitError {
     pub fn new(error_type: HakoFlockWaitErrorType, message: &str) -> Self {
-        Self { error_type, message: message.to_string() }
+        Self {
+            error_type,
+            message: message.to_string(),
+        }
     }
 
     /// Raised when the configured timeout elapses while waiting.
@@ -52,7 +55,10 @@ impl HakoFlockWaitError {
 
     /// Raised when an external interruption flag is observed while waiting.
     pub fn interrupted() -> Self {
-        Self::new(HakoFlockWaitErrorType::Interrupted, "file-lock wait interrupted")
+        Self::new(
+            HakoFlockWaitErrorType::Interrupted,
+            "file-lock wait interrupted",
+        )
     }
 
     /// The classification of this error.
@@ -98,7 +104,10 @@ impl HakoFlockWaitScope {
         let previous_options = WAIT_OPTIONS.with(|cell| *cell.borrow());
         let had_previous = WAIT_ENABLED.with(|cell| cell.swap(true, Ordering::Relaxed));
         WAIT_OPTIONS.with(|cell| *cell.borrow_mut() = options);
-        Self { had_previous, previous_options }
+        Self {
+            had_previous,
+            previous_options,
+        }
     }
 }
 
@@ -187,7 +196,11 @@ pub fn hako_flock_wait_push(timeout_ms: u32, interrupted: *mut i32) {
     let previous_options = WAIT_OPTIONS.with(|cell| *cell.borrow());
     let previous_enabled = WAIT_ENABLED.with(|cell| cell.swap(true, Ordering::Relaxed));
     WAIT_OPTIONS.with(|cell| *cell.borrow_mut() = options);
-    WAIT_FFI_STACK.with(|stack| stack.borrow_mut().push((previous_enabled, previous_options)));
+    WAIT_FFI_STACK.with(|stack| {
+        stack
+            .borrow_mut()
+            .push((previous_enabled, previous_options))
+    });
 }
 
 /// Restore the bounded-wait state saved by the matching
@@ -280,8 +293,8 @@ mod tests {
                 timeout_ms: 10,
                 interrupted: None,
             });
-        // While the outer scope is live, its tighter timeout governs.
-        assert!(hako_flock_wait_checkpoint(hako_flock_wait_now_ms()).is_ok());
+            // While the outer scope is live, its tighter timeout governs.
+            assert!(hako_flock_wait_checkpoint(hako_flock_wait_now_ms()).is_ok());
         }
         // On outer drop the inner (5000ms) scope is restored; a fresh start
         // still fits within its window.

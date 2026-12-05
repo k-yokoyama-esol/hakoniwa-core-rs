@@ -25,7 +25,6 @@ fn log_dbg(msg: impl std::fmt::Display) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
-        
         .append(true)
         .open("/tmp/hako_mmap_dbg.log")
     {
@@ -34,7 +33,7 @@ fn log_dbg(msg: impl std::fmt::Display) {
 }
 
 use crate::hako::utils::hako_share::r#impl::hako_mmap::{
-    HakoMmapObjectType, hako_mmap_close, hako_mmap_create, hako_mmap_destroy, hako_mmap_open,
+    hako_mmap_close, hako_mmap_create, hako_mmap_destroy, hako_mmap_open, HakoMmapObjectType,
 };
 use crate::hako::utils::hako_share::r#impl::hako_sem_flock;
 
@@ -48,7 +47,8 @@ pub const HAKO_SHM_LAYOUT_VERSION: u32 = 2;
 ///
 /// Layout: `magic` (u32) + `version` (u32) + `shm_id` (i32) + `sem_id` (i32) +
 /// `data_size` (u64) + `data[4]` (pad) = 24 + 4 = 28 bytes.
-pub const SHARED_MEMORY_META_DATA_TYPE_SIZE: usize = std::mem::size_of::<SharedMemoryMetaDataType>();
+pub const SHARED_MEMORY_META_DATA_TYPE_SIZE: usize =
+    std::mem::size_of::<SharedMemoryMetaDataType>();
 
 /// Shared-memory header structure (C++ `SharedMemoryMetaDataType`).
 ///
@@ -109,19 +109,15 @@ pub enum SharedMemoryError {
     /// The requested payload size would overflow the mmap total size.
     SizeOverflow { key: i32, size: usize },
     /// Header magic mismatch during load.
-    MagicMismatch {
-        key: i32,
-        found: u32,
-        expected: u32,
-    },
+    MagicMismatch { key: i32, found: u32, expected: u32 },
     /// Layout version mismatch during load.
-    VersionMismatch {
-        key: i32,
-        found: u32,
-        expected: u32,
-    },
+    VersionMismatch { key: i32, found: u32, expected: u32 },
     /// Payload size in the header does not match the requested size.
-    SizeMismatch { key: i32, found: u64, requested: usize },
+    SizeMismatch {
+        key: i32,
+        found: u64,
+        requested: usize,
+    },
     /// mmap handle could not be opened.
     MmapOpenFailed { key: i32 },
     /// The runtime config (`core_mmap_path`) could not be resolved, so the
@@ -133,11 +129,9 @@ pub enum SharedMemoryError {
 impl fmt::Display for SharedMemoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SharedMemoryError::SizeOverflow { key, size } => write!(
-                f,
-                "create_memory() size overflow key={} size={}",
-                key, size
-            ),
+            SharedMemoryError::SizeOverflow { key, size } => {
+                write!(f, "create_memory() size overflow key={} size={}", key, size)
+            }
             SharedMemoryError::MagicMismatch {
                 key,
                 found,
@@ -318,7 +312,10 @@ impl SharedMemoryMmap {
             }
 
             let shared_memory = HakoMmapObjectType::addr(mmap_obj);
-            log_dbg(format!("load_memory_shmid key={} mmap_obj={:?} shared_memory={:?}", key, mmap_obj, shared_memory));
+            log_dbg(format!(
+                "load_memory_shmid key={} mmap_obj={:?} shared_memory={:?}",
+                key, mmap_obj, shared_memory
+            ));
             if shared_memory.is_null() {
                 unsafe { hako_mmap_close(mmap_obj) };
                 return Err(SharedMemoryError::MmapOpenFailed { key });
@@ -335,7 +332,10 @@ impl SharedMemoryMmap {
 
             // Safety: `metap` points inside the mmap we just opened.
             unsafe {
-                log_dbg(format!("DEBUG metap={:?} ptr_ok magic_addr={:?} size={}", metap, metap as usize, size));
+                log_dbg(format!(
+                    "DEBUG metap={:?} ptr_ok magic_addr={:?} size={}",
+                    metap, metap as usize, size
+                ));
                 // Read the fields we need before any close/munmap, since
                 // `hako_mmap_close` unmaps this region and the pointers below
                 // would then dangle.
@@ -384,8 +384,7 @@ impl SharedMemoryMmap {
 
         let info = self.find_memory_info(key)?;
         // Payload pointer = header base + offset of `data` (24 bytes).
-        let payload =
-            info.addr as usize + std::mem::offset_of!(SharedMemoryMetaDataType, data);
+        let payload = info.addr as usize + std::mem::offset_of!(SharedMemoryMetaDataType, data);
         Ok(payload as *mut c_void)
     }
 
@@ -483,7 +482,9 @@ mod tests {
         let (_cfg, _dir) = crate::test_support::TempCoreConfig::new();
         let mut shm = SharedMemoryMmap::new();
         assert!(shm.create_memory(KEY_LOAD_AFTER_CREATE, TEST_SIZE).is_ok());
-        let payload = shm.load_memory(KEY_LOAD_AFTER_CREATE, TEST_SIZE).expect("payload");
+        let payload = shm
+            .load_memory(KEY_LOAD_AFTER_CREATE, TEST_SIZE)
+            .expect("payload");
         assert!(!payload.is_null());
         // Header is 24 bytes before the payload.
         let metap = unsafe { (payload as *mut u8).sub(24) as *mut SharedMemoryMetaDataType };

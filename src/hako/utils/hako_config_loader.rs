@@ -125,9 +125,8 @@ pub fn core_mmap_path() -> Result<String, String> {
             }
             // Per-user runtime state (~/.hakoniwa/mmap) is created on first
             // use so users never have to mkdir before the first run.
-            std::fs::create_dir_all(&path).map_err(|e| {
-                format!("cannot create core_mmap_path directory: {} ({})", path, e)
-            })?;
+            std::fs::create_dir_all(&path)
+                .map_err(|e| format!("cannot create core_mmap_path directory: {} ({})", path, e))?;
             Ok(path)
         }
         _ => Err(format!(
@@ -160,7 +159,10 @@ mod tests {
     #[test]
     fn missing_file_yields_none() {
         let _serial = crate::test_support::config_serial_lock();
-        std::env::set_var("HAKO_CONFIG_PATH", "/nonexistent/hako_config_does_not_exist.json");
+        std::env::set_var(
+            "HAKO_CONFIG_PATH",
+            "/nonexistent/hako_config_does_not_exist.json",
+        );
         let cfg = hako_config_load().unwrap();
         std::env::remove_var("HAKO_CONFIG_PATH");
         assert!(cfg.param.is_none());

@@ -80,7 +80,11 @@ impl Default for AssetCallbackType {
         #[allow(clippy::transmute_null_to_fn)]
         #[allow(invalid_value)]
         let null: fn() = unsafe { core::mem::transmute::<usize, fn()>(0usize) };
-        Self { start: null, stop: null, reset: null }
+        Self {
+            start: null,
+            stop: null,
+            reset: null,
+        }
     }
 }
 

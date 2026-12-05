@@ -10,13 +10,13 @@
 use std::sync::OnceLock;
 
 use crate::data::hako_master_data::HakoMasterData;
+use crate::hako::core::context::hako_context::HakoContext;
 use crate::hako::hako_asset_impl::HakoAssetControllerImpl;
 use crate::hako::hako_master_impl::HakoMasterControllerImpl;
 use crate::hako::hako_simevent_impl::HakoSimulationEventController;
-use crate::hako::core::context::hako_context::HakoContext;
-use crate::hako::utils::hako_config_loader::hako_config_load;
 use crate::hako::log::add as hako_log;
 use crate::hako::log::set_master_data;
+use crate::hako::utils::hako_config_loader::hako_config_load;
 use crate::types::hako_types::HakoTimeType;
 
 /// The master-data segment is mapped once per process and outlives the whole
@@ -54,12 +54,20 @@ pub fn init() -> bool {
             let _ = data.init("shm");
         }
         Some(param) => {
-            let shm_type = param.get("shm_type")
+            let shm_type = param
+                .get("shm_type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("shm");
             let _ = data.init(shm_type);
-            if param.get("asset_timeout_usec").and_then(|v| v.as_number()).is_some() {
-                let t = param["asset_timeout_usec"].as_number().and_then(|n| n.as_i64()).unwrap_or(0);
+            if param
+                .get("asset_timeout_usec")
+                .and_then(|v| v.as_number())
+                .is_some()
+            {
+                let t = param["asset_timeout_usec"]
+                    .as_number()
+                    .and_then(|n| n.as_i64())
+                    .unwrap_or(0);
                 data.set_asset_timeout_usec(t as HakoTimeType);
             }
         }
@@ -84,8 +92,7 @@ pub fn init() -> bool {
 pub fn destroy() {
     let context = HakoContext::new();
     if let Some(data) = MASTER_DATA.get() {
-        if !context.is_same_pid(data.get_master_pid() as crate::types::hako_osdeps::PidType) {
-        }
+        if !context.is_same_pid(data.get_master_pid() as crate::types::hako_osdeps::PidType) {}
         // The shared-memory mapping stays mapped (the C++ counterpart leaks it
         // too). The owning `Box` stays owned by the OnceLock (immutable once
         // set); re-init simply reuses the same process-lifetime handle.
@@ -116,7 +123,9 @@ pub fn create_master() -> Option<&'static HakoMasterControllerImpl> {
         match hako_config_load() {
             Ok(config) => {
                 let mut data = Box::new(HakoMasterData::new());
-                let shm_type = config.param.as_ref()
+                let shm_type = config
+                    .param
+                    .as_ref()
                     .and_then(|p| p.get("shm_type"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("shm");
@@ -202,7 +211,9 @@ pub fn create_asset_controller() -> Option<&'static HakoAssetControllerImpl> {
             }
         };
         let mut data = Box::new(HakoMasterData::new());
-        let shm_type = config.param.as_ref()
+        let shm_type = config
+            .param
+            .as_ref()
             .and_then(|p| p.get("shm_type"))
             .and_then(|v| v.as_str())
             .unwrap_or("shm");
@@ -239,7 +250,9 @@ pub fn get_simevent_controller() -> Option<&'static HakoSimulationEventControlle
             }
         };
         let mut data = Box::new(HakoMasterData::new());
-        let shm_type = config.param.as_ref()
+        let shm_type = config
+            .param
+            .as_ref()
             .and_then(|p| p.get("shm_type"))
             .and_then(|v| v.as_str())
             .unwrap_or("shm");
@@ -250,18 +263,24 @@ pub fn get_simevent_controller() -> Option<&'static HakoSimulationEventControlle
                 return None;
             }
         }
-        if config.param.as_ref()
+        if config
+            .param
+            .as_ref()
             .and_then(|p| p.get("asset_timeout_usec"))
             .and_then(|v| v.as_number())
             .is_some()
         {
-            let t = config.param.as_ref().unwrap()["asset_timeout_usec"].as_number().and_then(|n| n.as_i64()).unwrap_or(0);
+            let t = config.param.as_ref().unwrap()["asset_timeout_usec"]
+                .as_number()
+                .and_then(|n| n.as_i64())
+                .unwrap_or(0);
             data.set_asset_timeout_usec(t as HakoTimeType);
         }
         let _ = MASTER_DATA.set(data);
     }
 
     let data = MASTER_DATA.get().unwrap();
-    let ptr = SIMEVENT_PTR.get_or_init(|| Box::new(HakoSimulationEventController::new(data.as_ptr())));
+    let ptr =
+        SIMEVENT_PTR.get_or_init(|| Box::new(HakoSimulationEventController::new(data.as_ptr())));
     Some(ptr.as_ref())
 }

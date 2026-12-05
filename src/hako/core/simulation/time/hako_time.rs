@@ -129,7 +129,10 @@ mod tests {
         let mut w = TheWorld::new(1_000, 100);
         // One asset is at 0, world at 0. diff = 0, which is > -1000, so can step.
         let asset_times = vec![0];
-        assert_eq!(w.time_begins_to_move(asset_times.clone().into_boxed_slice().as_mut()), 100);
+        assert_eq!(
+            w.time_begins_to_move(asset_times.clone().into_boxed_slice().as_mut()),
+            100
+        );
 
         // Now world is 100. Asset still 0. diff = 0 - 100 = -100 <= -1000? No.
         // So it can still step. Advance world until diff <= -1000.

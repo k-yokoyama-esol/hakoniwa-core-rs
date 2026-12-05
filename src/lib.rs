@@ -11,11 +11,11 @@
 // removed in favour of the cxx bridge.)
 
 pub mod api;
-pub mod types;
 pub mod config;
 pub mod data;
 pub mod hako;
 pub mod share;
+pub mod types;
 
 #[cfg(test)]
 pub mod test_support;

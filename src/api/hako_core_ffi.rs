@@ -115,6 +115,29 @@ fn lock_slot<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Catch a panic raised inside an FFI body so it never unwinds across the
+/// `extern "C"` boundary — unwinding into C is undefined behaviour and, since
+/// Rust 1.81, an immediate process abort. Each entry point maps `Err` onto
+/// its documented failure value (false / NULL / -1 / health-failure), so a
+/// library-internal bug degrades to a C-visible error instead of killing the
+/// host process.
+fn ffi_catch<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+}
+
+/// Log a caught panic payload (both `&str` and `String` payloads) together
+/// with the entry-point name so the failure is diagnosable from the C++ side.
+fn ffi_panic_log(name: &str, payload: &(dyn std::any::Any + Send)) {
+    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        String::from("non-string panic payload")
+    };
+    eprintln!("ERROR: {name} caught Rust panic: {msg}");
+}
+
 /// Decode a C string, treating NULL and invalid UTF-8 as `default`.
 ///
 /// # Safety
@@ -150,20 +173,31 @@ fn leak_cstring(value: &str) -> *const c_char {
 /// `shm_type` must be NULL or a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn hako_master_create(shm_type: *const c_char) -> bool {
-    // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
-    let shm_type = unsafe { cstr_or(shm_type, "mmap") };
-    let mut slot = lock_slot(&MASTER);
-    if slot.is_some() {
-        return true;
+    match ffi_catch(|| {
+        // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
+        let shm_type = unsafe { cstr_or(shm_type, "mmap") };
+        let mut slot = lock_slot(&MASTER);
+        if slot.is_some() {
+            return true;
+        }
+        let mut data = Box::new(HakoMasterData::new());
+        if data.init(shm_type).is_err() {
+            return false;
+        }
+        let shm_type_ptr = leak_cstring(data.get_shm_type());
+        let data = Box::leak(data);
+        *slot = Some(MasterSlot {
+            data,
+            shm_type: shm_type_ptr,
+        });
+        true
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_create", p.as_ref());
+            false
+        }
     }
-    let mut data = Box::new(HakoMasterData::new());
-    if data.init(shm_type).is_err() {
-        return false;
-    }
-    let shm_type_ptr = leak_cstring(data.get_shm_type());
-    let data = Box::leak(data);
-    *slot = Some(MasterSlot { data, shm_type: shm_type_ptr });
-    true
 }
 
 /// Attach to an existing master-data segment. Mirrors C++
@@ -177,39 +211,57 @@ pub unsafe extern "C" fn hako_master_create(shm_type: *const c_char) -> bool {
 /// `shm_type` must be NULL or a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn hako_master_load(shm_type: *const c_char) -> bool {
-    // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
-    let shm_type = unsafe { cstr_or(shm_type, "mmap") };
-    let mut slot = lock_slot(&MASTER);
-    if let Some(existing) = slot.as_ref() {
-        return existing.get_mut().load(shm_type).unwrap_or(false);
+    match ffi_catch(|| {
+        // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
+        let shm_type = unsafe { cstr_or(shm_type, "mmap") };
+        let mut slot = lock_slot(&MASTER);
+        if let Some(existing) = slot.as_ref() {
+            return existing.get_mut().load(shm_type).unwrap_or(false);
+        }
+        let mut data = Box::new(HakoMasterData::new());
+        match data.load(shm_type) {
+            Ok(true) => {}
+            _ => return false,
+        }
+        let shm_type_ptr = leak_cstring(data.get_shm_type());
+        let data = Box::leak(data);
+        *slot = Some(MasterSlot {
+            data,
+            shm_type: shm_type_ptr,
+        });
+        true
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_load", p.as_ref());
+            false
+        }
     }
-    let mut data = Box::new(HakoMasterData::new());
-    match data.load(shm_type) {
-        Ok(true) => {}
-        _ => return false,
-    }
-    let shm_type_ptr = leak_cstring(data.get_shm_type());
-    let data = Box::leak(data);
-    *slot = Some(MasterSlot { data, shm_type: shm_type_ptr });
-    true
 }
 
 /// Tear down the master-data segment and clear the slot. Mirrors C++
 /// `master_data_ptr->destroy()` followed by `master_data_ptr = nullptr`.
 #[no_mangle]
 pub extern "C" fn hako_master_destroy() {
-    let mut slot = lock_slot(&MASTER);
-    if let Some(entry) = slot.take() {
-        // SAFETY: `data` points at the wrapper leaked by init/load; the slot
-        // mutex guarantees exclusive access, and dropping it back into a Box
-        // only releases the wrapper (the C++ counterpart leaks the mapping
-        // too, and `HakoMasterData::destroy` releases the segment).
-        let data = unsafe { Box::from_raw(entry.data) };
-        let mut data = data;
-        data.destroy();
-        drop(data);
-        // The leaked shm-type CString is intentionally not reclaimed so any
-        // pointer already handed to C++ stays readable until process exit.
+    match ffi_catch(|| {
+        let mut slot = lock_slot(&MASTER);
+        if let Some(entry) = slot.take() {
+            // SAFETY: `data` points at the wrapper leaked by init/load; the slot
+            // mutex guarantees exclusive access, and dropping it back into a Box
+            // only releases the wrapper (the C++ counterpart leaks the mapping
+            // too, and `HakoMasterData::destroy` releases the segment).
+            let data = unsafe { Box::from_raw(entry.data) };
+            let mut data = data;
+            data.destroy();
+            drop(data);
+            // The leaked shm-type CString is intentionally not reclaimed so any
+            // pointer already handed to C++ stays readable until process exit.
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_destroy", p.as_ref());
+        }
     }
 }
 
@@ -218,10 +270,18 @@ pub extern "C" fn hako_master_destroy() {
 /// data is not initialised.
 #[no_mangle]
 pub extern "C" fn hako_master_get_shm_type() -> *const c_char {
-    let slot = lock_slot(&MASTER);
-    match slot.as_ref() {
-        Some(entry) => entry.shm_type,
-        None => std::ptr::null(),
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        match slot.as_ref() {
+            Some(entry) => entry.shm_type,
+            None => std::ptr::null(),
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_get_shm_type", p.as_ref());
+            std::ptr::null()
+        }
     }
 }
 
@@ -229,27 +289,48 @@ pub extern "C" fn hako_master_get_shm_type() -> *const c_char {
 /// `master_data_ptr->set_asset_timeout_usec()`.
 #[no_mangle]
 pub extern "C" fn hako_master_set_asset_timeout_usec(timeout_usec: HakoTimeType) {
-    let slot = lock_slot(&MASTER);
-    if let Some(entry) = slot.as_ref() {
-        entry.get_mut().set_asset_timeout_usec(timeout_usec);
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        if let Some(entry) = slot.as_ref() {
+            entry.get_mut().set_asset_timeout_usec(timeout_usec);
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_set_asset_timeout_usec", p.as_ref());
+        }
     }
 }
 
 /// Acquire the data-exclusive master lock. Mirrors C++ `lock()`.
 #[no_mangle]
 pub extern "C" fn hako_master_lock() {
-    let slot = lock_slot(&MASTER);
-    if let Some(entry) = slot.as_ref() {
-        entry.get_mut().lock();
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        if let Some(entry) = slot.as_ref() {
+            entry.get_mut().lock();
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_lock", p.as_ref());
+        }
     }
 }
 
 /// Release the data-exclusive master lock. Mirrors C++ `unlock()`.
 #[no_mangle]
 pub extern "C" fn hako_master_unlock() {
-    let slot = lock_slot(&MASTER);
-    if let Some(entry) = slot.as_ref() {
-        entry.get_mut().unlock();
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        if let Some(entry) = slot.as_ref() {
+            entry.get_mut().unlock();
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_unlock", p.as_ref());
+        }
     }
 }
 
@@ -258,10 +339,18 @@ pub extern "C" fn hako_master_unlock() {
 /// Returns `false` when the master data is not initialised.
 #[no_mangle]
 pub extern "C" fn hako_master_is_locked() -> bool {
-    let slot = lock_slot(&MASTER);
-    match slot.as_ref() {
-        Some(entry) => entry.get().is_locked(),
-        None => false,
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        match slot.as_ref() {
+            Some(entry) => entry.get().is_locked(),
+            None => false,
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_is_locked", p.as_ref());
+            false
+        }
     }
 }
 
@@ -270,17 +359,25 @@ pub extern "C" fn hako_master_is_locked() -> bool {
 /// the master data is not attached.
 #[no_mangle]
 pub extern "C" fn hako_master_get_master_pid() -> u32 {
-    let slot = lock_slot(&MASTER);
-    match slot.as_ref() {
-        Some(entry) => {
-            let data = entry.get();
-            if data.is_attached() {
-                data.get_master_pid()
-            } else {
-                0
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        match slot.as_ref() {
+            Some(entry) => {
+                let data = entry.get();
+                if data.is_attached() {
+                    data.get_master_pid()
+                } else {
+                    0
+                }
             }
+            None => 0,
         }
-        None => 0,
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_get_master_pid", p.as_ref());
+            0
+        }
     }
 }
 
@@ -289,17 +386,25 @@ pub extern "C" fn hako_master_get_master_pid() -> u32 {
 /// NULL when the master data is not attached.
 #[no_mangle]
 pub extern "C" fn hako_master_ref_time() -> *mut HakoTimeSetType {
-    let slot = lock_slot(&MASTER);
-    match slot.as_ref() {
-        Some(entry) => {
-            let data = entry.get_mut();
-            if data.is_attached() {
-                data.ref_time_nolock() as *mut HakoTimeSetType
-            } else {
-                std::ptr::null_mut()
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        match slot.as_ref() {
+            Some(entry) => {
+                let data = entry.get_mut();
+                if data.is_attached() {
+                    data.ref_time_nolock() as *mut HakoTimeSetType
+                } else {
+                    std::ptr::null_mut()
+                }
             }
+            None => std::ptr::null_mut(),
         }
-        None => std::ptr::null_mut(),
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_ref_time", p.as_ref());
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -318,28 +423,35 @@ pub unsafe extern "C" fn hako_master_add_log(
     function: *const c_char,
     message: *const c_char,
 ) {
-    // SAFETY: FFI contract — each pointer is NULL or a valid C string.
-    let level = unsafe { cstr_or(level, "INFO") };
-    // SAFETY: as above.
-    let file = unsafe { cstr_or(file, "") };
-    // SAFETY: as above.
-    let function = unsafe { cstr_or(function, "") };
-    // SAFETY: as above.
-    let message = unsafe { cstr_or(message, "") };
+    match ffi_catch(|| {
+        // SAFETY: FFI contract — each pointer is NULL or a valid C string.
+        let level = unsafe { cstr_or(level, "INFO") };
+        // SAFETY: as above.
+        let file = unsafe { cstr_or(file, "") };
+        // SAFETY: as above.
+        let function = unsafe { cstr_or(function, "") };
+        // SAFETY: as above.
+        let message = unsafe { cstr_or(message, "") };
 
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return;
-    };
-    let data = entry.get();
-    if !data.is_attached() {
-        return;
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return;
+        };
+        let data = entry.get();
+        if !data.is_attached() {
+            return;
+        }
+        if data.is_locked() {
+            eprintln!("WARN: hako log is discarded because of master lock is locked....");
+            return;
+        }
+        data.add_log_internal(level, file, line, function, message);
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_add_log", p.as_ref());
+        }
     }
-    if data.is_locked() {
-        eprintln!("WARN: hako log is discarded because of master lock is locked....");
-        return;
-    }
-    data.add_log_internal(level, file, line, function, message);
 }
 
 /// Fire the PDU *load* path on the FFI master data. Mirrors C++
@@ -350,15 +462,22 @@ pub unsafe extern "C" fn hako_master_add_log(
 /// initialised or no channels exist.
 #[no_mangle]
 pub extern "C" fn hako_trigger_pdu_data_load() {
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return;
-    };
-    let data = entry.get_mut();
-    if !data.is_attached() {
-        return;
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return;
+        };
+        let data = entry.get_mut();
+        if !data.is_attached() {
+            return;
+        }
+        data.get_pdu_data_mut().ensure_loaded();
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_trigger_pdu_data_load", p.as_ref());
+        }
     }
-    data.get_pdu_data_mut().ensure_loaded();
 }
 
 /// Resolve a logical channel id to its real index on the FFI master data's
@@ -368,21 +487,27 @@ pub extern "C" fn hako_trigger_pdu_data_load() {
 /// # Safety
 /// `robo_name` must be a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn hako_pdu_get_channel(
-    robo_name: *const c_char,
-    channel_id: i32,
-) -> i32 {
-    // SAFETY: FFI contract — `robo_name` is a valid C string.
-    let robo_name = unsafe { cstr_or(robo_name, "") };
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return -1;
-    };
-    let data = entry.get_mut();
-    if !data.is_attached() {
-        return -1;
+pub unsafe extern "C" fn hako_pdu_get_channel(robo_name: *const c_char, channel_id: i32) -> i32 {
+    match ffi_catch(|| {
+        // SAFETY: FFI contract — `robo_name` is a valid C string.
+        let robo_name = unsafe { cstr_or(robo_name, "") };
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return -1;
+        };
+        let data = entry.get_mut();
+        if !data.is_attached() {
+            return -1;
+        }
+        data.get_pdu_data_mut()
+            .get_pdu_channel(robo_name, channel_id)
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_pdu_get_channel", p.as_ref());
+            -1
+        }
     }
-    data.get_pdu_data_mut().get_pdu_channel(robo_name, channel_id)
 }
 
 /// Register (or look up) a logical channel bound to `robo_name`. Mirrors C++
@@ -396,33 +521,49 @@ pub unsafe extern "C" fn hako_pdu_create_lchannel(
     channel_id: i32,
     size: usize,
 ) -> bool {
-    // SAFETY: FFI contract — `robo_name` is a valid C string.
-    let robo_name = unsafe { cstr_or(robo_name, "") };
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return false;
-    };
-    let data = entry.get_mut();
-    if !data.is_attached() {
-        return false;
+    match ffi_catch(|| {
+        // SAFETY: FFI contract — `robo_name` is a valid C string.
+        let robo_name = unsafe { cstr_or(robo_name, "") };
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return false;
+        };
+        let data = entry.get_mut();
+        if !data.is_attached() {
+            return false;
+        }
+        data.get_pdu_data_mut()
+            .create_local_channel(robo_name, channel_id, size)
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_pdu_create_lchannel", p.as_ref());
+            false
+        }
     }
-    data.get_pdu_data_mut()
-        .create_local_channel(robo_name, channel_id, size)
 }
 
 /// Whether a PDU channel table exists for the current asset count. Mirrors
 /// C++ `master_data_->get_pdu_data()->is_pdu_created()`.
 #[no_mangle]
 pub extern "C" fn hako_pdu_is_created() -> bool {
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return false;
-    };
-    let data = entry.get_mut();
-    if !data.is_attached() {
-        return false;
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return false;
+        };
+        let data = entry.get_mut();
+        if !data.is_attached() {
+            return false;
+        }
+        data.get_pdu_data_mut().is_pdu_created()
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_pdu_is_created", p.as_ref());
+            false
+        }
     }
-    data.get_pdu_data_mut().is_pdu_created()
 }
 
 /// Write `len` bytes into `channel_id` (external writer path). Mirrors C++
@@ -431,20 +572,24 @@ pub extern "C" fn hako_pdu_is_created() -> bool {
 /// # Safety
 /// `pdu_data` must point at `len` readable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn hako_pdu_write(
-    channel_id: i32,
-    pdu_data: *const u8,
-    len: usize,
-) -> bool {
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return false;
-    };
-    let data = entry.get_mut();
-    if !data.is_attached() {
-        return false;
+pub unsafe extern "C" fn hako_pdu_write(channel_id: i32, pdu_data: *const u8, len: usize) -> bool {
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return false;
+        };
+        let data = entry.get_mut();
+        if !data.is_attached() {
+            return false;
+        }
+        data.get_pdu_data_mut().write_pdu(channel_id, pdu_data, len)
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_pdu_write", p.as_ref());
+            false
+        }
     }
-    data.get_pdu_data_mut().write_pdu(channel_id, pdu_data, len)
 }
 
 /// Read `len` bytes from `channel_id` for asset `asset_id`. Mirrors C++
@@ -459,15 +604,24 @@ pub unsafe extern "C" fn hako_pdu_read(
     pdu_data: *mut u8,
     len: usize,
 ) -> bool {
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return false;
-    };
-    let data = entry.get_mut();
-    if !data.is_attached() {
-        return false;
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return false;
+        };
+        let data = entry.get_mut();
+        if !data.is_attached() {
+            return false;
+        }
+        data.get_pdu_data_mut()
+            .read_pdu(asset_id, channel_id, pdu_data, len)
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_pdu_read", p.as_ref());
+            false
+        }
     }
-    data.get_pdu_data_mut().read_pdu(asset_id, channel_id, pdu_data, len)
 }
 
 /// Read `len` bytes from `channel_id` for an external (non-asset) reader.
@@ -481,16 +635,24 @@ pub unsafe extern "C" fn hako_pdu_read_for_external(
     pdu_data: *mut u8,
     len: usize,
 ) -> bool {
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return false;
-    };
-    let data = entry.get_mut();
-    if !data.is_attached() {
-        return false;
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return false;
+        };
+        let data = entry.get_mut();
+        if !data.is_attached() {
+            return false;
+        }
+        data.get_pdu_data_mut()
+            .read_pdu_for_external(channel_id, pdu_data, len)
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_pdu_read_for_external", p.as_ref());
+            false
+        }
     }
-    data.get_pdu_data_mut()
-        .read_pdu_for_external(channel_id, pdu_data, len)
 }
 
 /// Take the reader-busy flag on `channel_id` without copying. Mirrors C++
@@ -498,30 +660,48 @@ pub unsafe extern "C" fn hako_pdu_read_for_external(
 /// claims the external slot).
 #[no_mangle]
 pub extern "C" fn hako_pdu_read_spin_lock(asset_id: i32, channel_id: i32) -> bool {
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return false;
-    };
-    let data = entry.get_mut();
-    if !data.is_attached() {
-        return false;
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return false;
+        };
+        let data = entry.get_mut();
+        if !data.is_attached() {
+            return false;
+        }
+        data.get_pdu_data_mut()
+            .read_pdu_spin_lock(asset_id, channel_id)
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_pdu_read_spin_lock", p.as_ref());
+            false
+        }
     }
-    data.get_pdu_data_mut().read_pdu_spin_lock(asset_id, channel_id)
 }
 
 /// Release the reader-busy flag taken by [`hako_pdu_read_spin_lock`].
 /// Mirrors C++ `master_data_->get_pdu_data()->read_pdu_spin_unlock()`.
 #[no_mangle]
 pub extern "C" fn hako_pdu_read_spin_unlock(asset_id: i32, channel_id: i32) -> bool {
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return false;
-    };
-    let data = entry.get_mut();
-    if !data.is_attached() {
-        return false;
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return false;
+        };
+        let data = entry.get_mut();
+        if !data.is_attached() {
+            return false;
+        }
+        data.get_pdu_data_mut()
+            .read_pdu_spin_unlock(asset_id, channel_id)
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_pdu_read_spin_unlock", p.as_ref());
+            false
+        }
     }
-    data.get_pdu_data_mut().read_pdu_spin_unlock(asset_id, channel_id)
 }
 
 /// Look up an asset's id by name without taking the master lock. Mirrors C++
@@ -532,19 +712,27 @@ pub extern "C" fn hako_pdu_read_spin_unlock(asset_id: i32, channel_id: i32) -> b
 /// `name` must be a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn hako_master_get_asset_id_nolock(name: *const c_char) -> i32 {
-    // SAFETY: FFI contract — `name` is a valid C string.
-    let name = unsafe { cstr_or(name, "") };
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return -1;
-    };
-    let data = entry.get();
-    if !data.is_attached() {
-        return -1;
-    }
-    match data.get_asset_nolock(name) {
-        Some(asset) => asset.id,
-        None => -1,
+    match ffi_catch(|| {
+        // SAFETY: FFI contract — `name` is a valid C string.
+        let name = unsafe { cstr_or(name, "") };
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return -1;
+        };
+        let data = entry.get();
+        if !data.is_attached() {
+            return -1;
+        }
+        match data.get_asset_nolock(name) {
+            Some(asset) => asset.id,
+            None => -1,
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_get_asset_id_nolock", p.as_ref());
+            -1
+        }
     }
 }
 
@@ -553,16 +741,24 @@ pub unsafe extern "C" fn hako_master_get_asset_id_nolock(name: *const c_char) ->
 /// Returns the state discriminant, or -1 when the master is not attached.
 #[no_mangle]
 pub extern "C" fn hako_master_ref_state_nolock() -> i32 {
-    let slot = lock_slot(&MASTER);
-    let Some(entry) = slot.as_ref() else {
-        return -1;
-    };
-    let data = entry.get_mut();
-    if !data.is_attached() {
-        return -1;
+    match ffi_catch(|| {
+        let slot = lock_slot(&MASTER);
+        let Some(entry) = slot.as_ref() else {
+            return -1;
+        };
+        let data = entry.get_mut();
+        if !data.is_attached() {
+            return -1;
+        }
+        // The state enum is `#[repr(C)]` over an int discriminant.
+        *data.ref_state_nolock() as i32
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_master_ref_state_nolock", p.as_ref());
+            -1
+        }
     }
-    // The state enum is `#[repr(C)]` over an int discriminant.
-    *data.ref_state_nolock() as i32
 }
 
 /// Process-wide region handle (FFI analogue of a C++ factory-created
@@ -595,9 +791,17 @@ fn shm_inner(handle: *mut HakoShmHandle) -> Option<&'static HakoShmInner> {
 /// The returned pointer is only released by [`hako_shm_close`].
 #[no_mangle]
 pub extern "C" fn hako_shm_open() -> *mut HakoShmHandle {
-    Box::leak(Box::new(HakoShmInner {
-        regions: Mutex::new(HashMap::new()),
-    })) as *mut HakoShmInner as *mut HakoShmHandle
+    match ffi_catch(|| {
+        Box::leak(Box::new(HakoShmInner {
+            regions: Mutex::new(HashMap::new()),
+        })) as *mut HakoShmInner as *mut HakoShmHandle
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_shm_open", p.as_ref());
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// Close a region handle, unmapping every region it still owns (the backing
@@ -610,15 +814,24 @@ pub extern "C" fn hako_shm_open() -> *mut HakoShmHandle {
 /// not been closed yet, with no other thread using it.
 #[no_mangle]
 pub unsafe extern "C" fn hako_shm_close(handle: *mut HakoShmHandle) {
-    if handle.is_null() {
-        return;
+    match ffi_catch(|| {
+        if handle.is_null() {
+            return;
+        }
+        // SAFETY: FFI contract — the handle is a live `hako_shm_open` result and
+        // is not used afterwards; reclaiming the Box releases every mmap.
+        drop(unsafe { Box::from_raw(handle as *mut HakoShmInner) });
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_shm_close", p.as_ref());
+        }
     }
-    // SAFETY: FFI contract — the handle is a live `hako_shm_open` result and
-    // is not used afterwards; reclaiming the Box releases every mmap.
-    drop(unsafe { Box::from_raw(handle as *mut HakoShmInner) });
 }
 
-fn handle_regions(handle: *mut HakoShmHandle) -> Option<&'static Mutex<HashMap<i32, HakoSharedMemory>>> {
+fn handle_regions(
+    handle: *mut HakoShmHandle,
+) -> Option<&'static Mutex<HashMap<i32, HakoSharedMemory>>> {
     shm_inner(handle).map(|inner| &inner.regions)
 }
 
@@ -640,19 +853,27 @@ pub unsafe extern "C" fn hako_shm_create_memory(
     id: i32,
     size: usize,
 ) -> bool {
-    // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
-    let _shm_type = unsafe { cstr_or(shm_type, "mmap") };
-    let Some(regions) = handle_regions(handle) else {
-        return false;
-    };
-    let mut regions = lock_slot(regions);
-    let mut shmem = HakoSharedMemory::new();
-    match shmem.create_memory(id, size) {
-        Ok(_) => {
-            regions.insert(id, shmem);
-            true
+    match ffi_catch(|| {
+        // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
+        let _shm_type = unsafe { cstr_or(shm_type, "mmap") };
+        let Some(regions) = handle_regions(handle) else {
+            return false;
+        };
+        let mut regions = lock_slot(regions);
+        let mut shmem = HakoSharedMemory::new();
+        match shmem.create_memory(id, size) {
+            Ok(_) => {
+                regions.insert(id, shmem);
+                true
+            }
+            Err(_) => false,
         }
-        Err(_) => false,
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_shm_create_memory", p.as_ref());
+            false
+        }
     }
 }
 
@@ -673,22 +894,30 @@ pub unsafe extern "C" fn hako_shm_load_memory(
     id: i32,
     size: usize,
 ) -> *mut u8 {
-    // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
-    let _shm_type = unsafe { cstr_or(shm_type, "mmap") };
-    let Some(regions) = handle_regions(handle) else {
-        return std::ptr::null_mut();
-    };
-    let mut regions = lock_slot(regions);
-    if let Some(shmem) = regions.get(&id) {
-        return shmem.payload_ptr();
-    }
-    let mut shmem = HakoSharedMemory::new();
-    match shmem.load_memory(id, size) {
-        Ok(ptr) => {
-            regions.insert(id, shmem);
-            ptr
+    match ffi_catch(|| {
+        // SAFETY: FFI contract — `shm_type` is NULL or a valid C string.
+        let _shm_type = unsafe { cstr_or(shm_type, "mmap") };
+        let Some(regions) = handle_regions(handle) else {
+            return std::ptr::null_mut();
+        };
+        let mut regions = lock_slot(regions);
+        if let Some(shmem) = regions.get(&id) {
+            return shmem.payload_ptr();
         }
-        Err(_) => std::ptr::null_mut(),
+        let mut shmem = HakoSharedMemory::new();
+        match shmem.load_memory(id, size) {
+            Ok(ptr) => {
+                regions.insert(id, shmem);
+                ptr
+            }
+            Err(_) => std::ptr::null_mut(),
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_shm_load_memory", p.as_ref());
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -699,17 +928,22 @@ pub unsafe extern "C" fn hako_shm_load_memory(
 /// # Safety
 /// `handle` must be NULL or a live [`hako_shm_open`] handle.
 #[no_mangle]
-pub unsafe extern "C" fn hako_shm_lock_memory(
-    handle: *mut HakoShmHandle,
-    id: i32,
-) -> *mut u8 {
-    let Some(regions) = handle_regions(handle) else {
-        return std::ptr::null_mut();
-    };
-    let mut regions = lock_slot(regions);
-    match regions.get_mut(&id) {
-        Some(shmem) => shmem.lock_memory(id),
-        None => std::ptr::null_mut(),
+pub unsafe extern "C" fn hako_shm_lock_memory(handle: *mut HakoShmHandle, id: i32) -> *mut u8 {
+    match ffi_catch(|| {
+        let Some(regions) = handle_regions(handle) else {
+            return std::ptr::null_mut();
+        };
+        let mut regions = lock_slot(regions);
+        match regions.get_mut(&id) {
+            Some(shmem) => shmem.lock_memory(id),
+            None => std::ptr::null_mut(),
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_shm_lock_memory", p.as_ref());
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -720,12 +954,19 @@ pub unsafe extern "C" fn hako_shm_lock_memory(
 /// `handle` must be NULL or a live [`hako_shm_open`] handle.
 #[no_mangle]
 pub unsafe extern "C" fn hako_shm_unlock_memory(handle: *mut HakoShmHandle, id: i32) {
-    let Some(regions) = handle_regions(handle) else {
-        return;
-    };
-    let mut regions = lock_slot(regions);
-    if let Some(shmem) = regions.get_mut(&id) {
-        shmem.unlock_memory(id);
+    match ffi_catch(|| {
+        let Some(regions) = handle_regions(handle) else {
+            return;
+        };
+        let mut regions = lock_slot(regions);
+        if let Some(shmem) = regions.get_mut(&id) {
+            shmem.unlock_memory(id);
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_shm_unlock_memory", p.as_ref());
+        }
     }
 }
 
@@ -738,23 +979,28 @@ pub unsafe extern "C" fn hako_shm_unlock_memory(handle: *mut HakoShmHandle, id: 
 /// # Safety
 /// `handle` must be NULL or a live [`hako_shm_open`] handle.
 #[no_mangle]
-pub unsafe extern "C" fn hako_shm_destroy_memory(
-    handle: *mut HakoShmHandle,
-    id: i32,
-) -> bool {
-    let Some(regions) = handle_regions(handle) else {
-        return false;
-    };
-    let mut regions = lock_slot(regions);
-    match regions.remove(&id) {
-        Some(shmem) => {
-            // C++ parity: unmap (drop) + `sem::flock::destroy(sem_id)`; the
-            // backing file is intentionally left in place.
-            hako_sem_flock::destroy(shmem.sem_id());
-            drop(shmem);
-            true
+pub unsafe extern "C" fn hako_shm_destroy_memory(handle: *mut HakoShmHandle, id: i32) -> bool {
+    match ffi_catch(|| {
+        let Some(regions) = handle_regions(handle) else {
+            return false;
+        };
+        let mut regions = lock_slot(regions);
+        match regions.remove(&id) {
+            Some(shmem) => {
+                // C++ parity: unmap (drop) + `sem::flock::destroy(sem_id)`; the
+                // backing file is intentionally left in place.
+                hako_sem_flock::destroy(shmem.sem_id());
+                drop(shmem);
+                true
+            }
+            None => false,
         }
-        None => false,
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_shm_destroy_memory", p.as_ref());
+            false
+        }
     }
 }
 
@@ -765,13 +1011,21 @@ pub unsafe extern "C" fn hako_shm_destroy_memory(
 /// `handle` must be NULL or a live [`hako_shm_open`] handle.
 #[no_mangle]
 pub unsafe extern "C" fn hako_shm_get_semid(handle: *mut HakoShmHandle, id: i32) -> i32 {
-    let Some(regions) = handle_regions(handle) else {
-        return -1;
-    };
-    let regions = lock_slot(regions);
-    match regions.get(&id) {
-        Some(shmem) => shmem.sem_id(),
-        None => -1,
+    match ffi_catch(|| {
+        let Some(regions) = handle_regions(handle) else {
+            return -1;
+        };
+        let regions = lock_slot(regions);
+        match regions.get(&id) {
+            Some(shmem) => shmem.sem_id(),
+            None => -1,
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_shm_get_semid", p.as_ref());
+            -1
+        }
     }
 }
 
@@ -784,13 +1038,21 @@ pub unsafe extern "C" fn hako_shm_get_semid(handle: *mut HakoShmHandle, id: i32)
 /// `handle` must be NULL or a live [`hako_shm_open`] handle.
 #[no_mangle]
 pub unsafe extern "C" fn hako_shm_payload_ptr(handle: *mut HakoShmHandle, id: i32) -> *mut u8 {
-    let Some(regions) = handle_regions(handle) else {
-        return std::ptr::null_mut();
-    };
-    let regions = lock_slot(regions);
-    match regions.get(&id) {
-        Some(shmem) => shmem.payload_ptr(),
-        None => std::ptr::null_mut(),
+    match ffi_catch(|| {
+        let Some(regions) = handle_regions(handle) else {
+            return std::ptr::null_mut();
+        };
+        let regions = lock_slot(regions);
+        match regions.get(&id) {
+            Some(shmem) => shmem.payload_ptr(),
+            None => std::ptr::null_mut(),
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_shm_payload_ptr", p.as_ref());
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -875,14 +1137,27 @@ fn outcome_code(attempt: &hako_sem_flock::MasterLockAttempt) -> i32 {
 /// returns `key` on success, -1 on failure.
 #[no_mangle]
 pub extern "C" fn hako_sem_flock_create(key: i32) -> i32 {
-    hako_sem_flock::create(key)
+    match ffi_catch(|| hako_sem_flock::create(key)) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_sem_flock_create", p.as_ref());
+            -1
+        }
+    }
 }
 
 /// Close the process flock handle (the backing file is left on disk).
 /// Mirrors C++ `sem::flock::destroy(sem_id)`.
 #[no_mangle]
 pub extern "C" fn hako_sem_flock_destroy(sem_id: i32) {
-    hako_sem_flock::destroy(sem_id);
+    match ffi_catch(|| {
+        hako_sem_flock::destroy(sem_id);
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_sem_flock_destroy", p.as_ref());
+        }
+    }
 }
 
 /// Acquire the master lock without raising. Mirrors C++ `master_lock(sem_id)`
@@ -896,16 +1171,24 @@ pub unsafe extern "C" fn hako_sem_flock_master_lock(
     sem_id: i32,
     out: *mut HakoMasterLockInspection,
 ) -> i32 {
-    if !out.is_null() {
-        // SAFETY: FFI contract — `out` is writable.
-        unsafe { std::ptr::write(out, std::mem::zeroed()) };
+    match ffi_catch(|| {
+        if !out.is_null() {
+            // SAFETY: FFI contract — `out` is writable.
+            unsafe { std::ptr::write(out, std::mem::zeroed()) };
+        }
+        let attempt = hako_sem_flock::master_lock_core(sem_id);
+        let code = outcome_code(&attempt);
+        if let Some(inspection) = &attempt.inspection {
+            fill_inspection(out, inspection);
+        }
+        code
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_sem_flock_master_lock", p.as_ref());
+            HAKO_MASTER_LOCK_HEALTH_FAILURE
+        }
     }
-    let attempt = hako_sem_flock::master_lock_core(sem_id);
-    let code = outcome_code(&attempt);
-    if let Some(inspection) = &attempt.inspection {
-        fill_inspection(out, inspection);
-    }
-    code
 }
 
 /// Release the master lock without raising. Mirrors C++ `master_unlock(sem_id)`;
@@ -918,16 +1201,24 @@ pub unsafe extern "C" fn hako_sem_flock_master_unlock(
     sem_id: i32,
     out: *mut HakoMasterLockInspection,
 ) -> i32 {
-    if !out.is_null() {
-        // SAFETY: FFI contract — `out` is writable.
-        unsafe { std::ptr::write(out, std::mem::zeroed()) };
+    match ffi_catch(|| {
+        if !out.is_null() {
+            // SAFETY: FFI contract — `out` is writable.
+            unsafe { std::ptr::write(out, std::mem::zeroed()) };
+        }
+        let attempt = hako_sem_flock::master_unlock_core(sem_id);
+        let code = outcome_code(&attempt);
+        if let Some(inspection) = &attempt.inspection {
+            fill_inspection(out, inspection);
+        }
+        code
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_sem_flock_master_unlock", p.as_ref());
+            HAKO_MASTER_LOCK_HEALTH_FAILURE
+        }
     }
-    let attempt = hako_sem_flock::master_unlock_core(sem_id);
-    let code = outcome_code(&attempt);
-    if let Some(inspection) = &attempt.inspection {
-        fill_inspection(out, inspection);
-    }
-    code
 }
 
 /// Inspect the master lock without taking it. Mirrors C++
@@ -942,54 +1233,85 @@ pub unsafe extern "C" fn hako_sem_flock_inspect(
     force_wait: bool,
     out: *mut HakoMasterLockInspection,
 ) {
-    if !out.is_null() {
-        // SAFETY: FFI contract — `out` is writable.
-        unsafe { std::ptr::write(out, std::mem::zeroed()) };
+    match ffi_catch(|| {
+        if !out.is_null() {
+            // SAFETY: FFI contract — `out` is writable.
+            unsafe { std::ptr::write(out, std::mem::zeroed()) };
+        }
+        let value = hako_sem_flock::inspect_master_lock(timeout_ms, force_wait);
+        fill_inspection(out, &value);
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_sem_flock_inspect", p.as_ref());
+        }
     }
-    let value = hako_sem_flock::inspect_master_lock(timeout_ms, force_wait);
-    fill_inspection(out, &value);
 }
 
 /// `MasterLockHealth` name ("OK" / "ABORT" / "UNKNOWN"). Mirrors C++
 /// `master_lock_health_name`. The returned pointer is a static string.
 #[no_mangle]
 pub extern "C" fn hako_sem_flock_health_name(health: i32) -> *const c_char {
-    let name = match health {
-        0 => c"OK",
-        1 => c"ABORT",
-        _ => c"UNKNOWN",
-    };
-    name.as_ptr()
+    match ffi_catch(|| {
+        let name = match health {
+            0 => c"OK",
+            1 => c"ABORT",
+            _ => c"UNKNOWN",
+        };
+        name.as_ptr()
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_sem_flock_health_name", p.as_ref());
+            c"UNKNOWN".as_ptr()
+        }
+    }
 }
 
 /// `MasterLockState` name. Mirrors C++ `master_lock_state_name`. The returned
 /// pointer is a static string.
 #[no_mangle]
 pub extern "C" fn hako_sem_flock_state_name(state: i32) -> *const c_char {
-    let name = match state {
-        0 => c"UNLOCKED",
-        1 => c"ACQUIRING",
-        2 => c"LOCKED",
-        3 => c"RELEASING",
-        _ => c"INVALID",
-    };
-    name.as_ptr()
+    match ffi_catch(|| {
+        let name = match state {
+            0 => c"UNLOCKED",
+            1 => c"ACQUIRING",
+            2 => c"LOCKED",
+            3 => c"RELEASING",
+            _ => c"INVALID",
+        };
+        name.as_ptr()
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_sem_flock_state_name", p.as_ref());
+            c"INVALID".as_ptr()
+        }
+    }
 }
 
 /// `MasterLockUnknownCause` name. Mirrors C++
 /// `master_lock_unknown_cause_name`. The returned pointer is a static string.
 #[no_mangle]
 pub extern "C" fn hako_sem_flock_unknown_cause_name(cause: i32) -> *const c_char {
-    let name = match cause {
-        0 => c"NONE",
-        1 => c"IDENTITY",
-        2 => c"FORMAT",
-        3 => c"CORRUPT",
-        4 => c"UNSUPPORTED",
-        5 => c"CONTENTION",
-        _ => c"SYSTEM",
-    };
-    name.as_ptr()
+    match ffi_catch(|| {
+        let name = match cause {
+            0 => c"NONE",
+            1 => c"IDENTITY",
+            2 => c"FORMAT",
+            3 => c"CORRUPT",
+            4 => c"UNSUPPORTED",
+            5 => c"CONTENTION",
+            _ => c"SYSTEM",
+        };
+        name.as_ptr()
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_sem_flock_unknown_cause_name", p.as_ref());
+            c"SYSTEM".as_ptr()
+        }
+    }
 }
 
 // ============================================================================
@@ -1006,13 +1328,27 @@ pub extern "C" fn hako_sem_flock_unknown_cause_name(cause: i32) -> *const c_char
 /// [`hako_flock_wait_scope_pop`] call on the same thread.
 #[no_mangle]
 pub unsafe extern "C" fn hako_flock_wait_scope_push(timeout_ms: u32, interrupted: *mut i32) {
-    hako_flock_wait::hako_flock_wait_push(timeout_ms, interrupted);
+    match ffi_catch(|| {
+        hako_flock_wait::hako_flock_wait_push(timeout_ms, interrupted);
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_flock_wait_scope_push", p.as_ref());
+        }
+    }
 }
 
 /// Restore the wait state saved by the matching push. Unmatched pops are no-ops.
 #[no_mangle]
 pub extern "C" fn hako_flock_wait_scope_pop() {
-    hako_flock_wait::hako_flock_wait_pop();
+    match ffi_catch(|| {
+        hako_flock_wait::hako_flock_wait_pop();
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_flock_wait_scope_pop", p.as_ref());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1091,7 +1427,10 @@ mod tests {
         let shm_type = hako_master_get_shm_type();
         assert!(!shm_type.is_null());
         // SAFETY: the FFI returned a valid C string.
-        assert_eq!(unsafe { CStr::from_ptr(shm_type) }.to_str().unwrap(), "mmap");
+        assert_eq!(
+            unsafe { CStr::from_ptr(shm_type) }.to_str().unwrap(),
+            "mmap"
+        );
 
         let pid = hako_master_get_master_pid();
         assert_eq!(pid, std::process::id());
@@ -1223,7 +1562,11 @@ mod tests {
         // Destroying on A must not evict B's entry.
         assert!(unsafe { hako_shm_destroy_memory(a, id) });
         // SAFETY: as above.
-        assert_ne!(unsafe { hako_shm_get_semid(b, id) }, -1, "B keeps its mapping");
+        assert_ne!(
+            unsafe { hako_shm_get_semid(b, id) },
+            -1,
+            "B keeps its mapping"
+        );
         // B's payload pointer is still valid and readable.
         // SAFETY: pb is still mapped through B.
         assert_eq!(unsafe { *pb }, 0xCD);
@@ -1256,7 +1599,8 @@ mod tests {
     }
 
     #[test]
-    fn master_lock_ffi_acquire_release() {        let _serial = master_test_lock();
+    fn master_lock_ffi_acquire_release() {
+        let _serial = master_test_lock();
         let _cfg = TestConfig::new();
 
         // Create the flock via the FFI, mirroring the C++ recovery tests.
@@ -1295,16 +1639,16 @@ mod tests {
         // end via the pushed scope's timeout — deterministically.
         let mut out = std::mem::MaybeUninit::<HakoMasterLockInspection>::zeroed();
         // SAFETY: out is writable.
-        assert_eq!(unsafe { hako_sem_flock_master_lock(0x00FF, std::ptr::null_mut()) }, HAKO_MASTER_LOCK_ACQUIRED);
+        assert_eq!(
+            unsafe { hako_sem_flock_master_lock(0x00FF, std::ptr::null_mut()) },
+            HAKO_MASTER_LOCK_ACQUIRED
+        );
 
         let interrupted = 0i32;
         // SAFETY: interrupted outlives the pushed scope and nothing writes
         // through it; the scope is popped before this block ends.
         unsafe {
-            hako_flock_wait_scope_push(
-                50,
-                &interrupted as *const i32 as *mut i32,
-            );
+            hako_flock_wait_scope_push(50, &interrupted as *const i32 as *mut i32);
             let code = hako_sem_flock_master_lock(0x00FF, out.as_mut_ptr());
             hako_flock_wait_scope_pop();
             assert_eq!(code, HAKO_MASTER_LOCK_WAIT_TIMEOUT);
@@ -1357,7 +1701,10 @@ mod tests {
         // SAFETY: valid C string.
         assert_eq!(unsafe { hako_pdu_get_channel(robo.as_ptr(), 7) }, -1);
         // SAFETY: valid C string.
-        assert_eq!(unsafe { hako_master_get_asset_id_nolock(robo.as_ptr()) }, -1);
+        assert_eq!(
+            unsafe { hako_master_get_asset_id_nolock(robo.as_ptr()) },
+            -1
+        );
         assert_eq!(hako_master_ref_state_nolock(), 0);
 
         // Register a logical channel and resolve it back.

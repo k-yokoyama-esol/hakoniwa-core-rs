@@ -1,10 +1,12 @@
 //! Master data structures and shared memory management
 
-use crate::config::{HAKO_ASSET_TIMEOUT_USEC, HAKO_FIXED_STRLEN_MAX, HAKO_LOGGER_ENTRYSIZE, HAKO_LOGGER_LOGNUM, HAKO_PDU_CHANNEL_MAX};
-use std::cmp::min;
+use crate::config::{
+    HAKO_ASSET_TIMEOUT_USEC, HAKO_FIXED_STRLEN_MAX, HAKO_LOGGER_ENTRYSIZE, HAKO_LOGGER_LOGNUM,
+    HAKO_PDU_CHANNEL_MAX,
+};
 use crate::data::hako_base_data::{
-    HakoAssetEntryEventType, HakoAssetEntryType, HakoAssetType, HakoPduChannelType,
-    HakoPduChannelMapType, HakoTimeSetType, HakoTimeModeType,
+    HakoAssetEntryEventType, HakoAssetEntryType, HakoAssetType, HakoPduChannelMapType,
+    HakoPduChannelType, HakoTimeModeType, HakoTimeSetType,
 };
 use crate::data::hako_pdu_data::HakoPduData;
 use crate::data::hako_pdu_hooks::{fire_on_pdu_data_create, fire_on_pdu_data_reset};
@@ -15,6 +17,7 @@ use crate::share::hako_shared_memory::HakoSharedMemory;
 use crate::types::hako_types::{
     AssetCallbackType, HakoAssetIdType, HakoFixedStringType, HakoSimulationStateType, HakoTimeType,
 };
+use std::cmp::min;
 
 /// Re-export the canonical asset-count constant so downstream modules (tests
 /// included) can name it from `crate::data::hako_master_data` rather than
@@ -387,7 +390,12 @@ impl HakoMasterData {
     /// Mirrors the C++ `alloc_asset()`: a slot is only allocated while the
     /// simulation is `Stopped`, the name is not already registered, and there is
     /// room (`asset_num < HAKO_DATA_MAX_ASSET_NUM`).
-    pub fn alloc_asset(&mut self, name: &str, asset_type: HakoAssetType, callback: Option<&AssetCallbackType>) -> HakoAssetIdType {
+    pub fn alloc_asset(
+        &mut self,
+        name: &str,
+        asset_type: HakoAssetType,
+        callback: Option<&AssetCallbackType>,
+    ) -> HakoAssetIdType {
         if asset_type == HakoAssetType::Unknown {
             return -1;
         }
@@ -399,10 +407,7 @@ impl HakoMasterData {
         let st = *self.ref_state_nolock();
         let name_reg = self.get_asset_nolock(name).is_some();
         let count = self.data().asset_num as usize;
-        if st == HakoSimulationStateType::Stopped
-            && !name_reg
-            && count < HAKO_DATA_MAX_ASSET_NUM
-        {
+        if st == HakoSimulationStateType::Stopped && !name_reg && count < HAKO_DATA_MAX_ASSET_NUM {
             for i in 0..HAKO_DATA_MAX_ASSET_NUM {
                 if self.data().assets[i].asset_type == HakoAssetType::Unknown {
                     // `data_mut()` borrows the mapped struct directly, so every
@@ -422,9 +427,7 @@ impl HakoMasterData {
                     master.assets_ev[i].pid = HakoContext::new().get_pid() as u32;
                     master.assets_ev[i].ctime = 0;
                     self.update_asset_time(i as HakoAssetIdType);
-                    if let Ok(()) =
-                        hako_string2fixed(name, &mut self.data_mut().assets[i].name)
-                    {
+                    if let Ok(()) = hako_string2fixed(name, &mut self.data_mut().assets[i].name) {
                         // name copied into fixed buffer
                     }
                     self.data_mut().asset_num += 1;
@@ -511,7 +514,10 @@ impl HakoMasterData {
     /// which a shared borrow cannot express. This mirrors the C++ non-const
     /// access to `assets_ev[i]`. The caller must hold the master lock; the
     /// field access is therefore unsafely mutable.
-    pub fn mut_get_asset_event_nolock(&mut self, id: HakoAssetIdType) -> Option<&mut HakoAssetEntryEventType> {
+    pub fn mut_get_asset_event_nolock(
+        &mut self,
+        id: HakoAssetIdType,
+    ) -> Option<&mut HakoAssetEntryEventType> {
         if (0..HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType).contains(&id)
             && self.data().assets[id as usize].asset_type != HakoAssetType::Unknown
         {
@@ -612,13 +618,17 @@ impl HakoMasterData {
 
     /// Views the PDU region embedded in the master-data segment.
     pub fn get_pdu_data(&self) -> &HakoPduData {
-        self.pdu.as_ref().expect("HakoMasterData: pdu view not attached")
+        self.pdu
+            .as_ref()
+            .expect("HakoMasterData: pdu view not attached")
     }
 
     /// Mutably views the PDU region, for callers that mutate it (e.g.
     /// `create_local_channel`).
     pub fn get_pdu_data_mut(&mut self) -> &mut HakoPduData {
-        self.pdu.as_mut().expect("HakoMasterData: pdu view not attached")
+        self.pdu
+            .as_mut()
+            .expect("HakoMasterData: pdu view not attached")
     }
 
     /// Reset the PDU region (clear channels / maps).
@@ -713,7 +723,10 @@ impl HakoMasterData {
         let index = min(self.data().log.index as usize, HAKO_LOGGER_LOGNUM);
         for i in 0..index {
             let entry = &self.data().log.data[i];
-            let len = entry.iter().position(|&b| b == 0).unwrap_or(HAKO_LOGGER_ENTRYSIZE);
+            let len = entry
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(HAKO_LOGGER_ENTRYSIZE);
             let s = std::str::from_utf8(&entry[..len]).unwrap_or_default();
             println!("{s}");
         }
@@ -732,7 +745,10 @@ impl HakoMasterData {
                 continue;
             }
             let name = hako_fixed2string(&entry.name);
-            println!("  asset[{i}] id={} name=\"{name}\" type={:?}", entry.id, entry.asset_type);
+            println!(
+                "  asset[{i}] id={} name=\"{name}\" type={:?}",
+                entry.id, entry.asset_type
+            );
         }
     }
 }

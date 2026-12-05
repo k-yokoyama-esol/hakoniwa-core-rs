@@ -1,6 +1,8 @@
 //! Master lock for coordinating simulation access
 
-use crate::share::hako_sem_flock::{HakoFlockObject, hako_flock_create, hako_flock_acquire, hako_flock_release};
+use crate::share::hako_sem_flock::{
+    hako_flock_acquire, hako_flock_create, hako_flock_release, HakoFlockObject,
+};
 use std::sync::Mutex;
 
 /// Master lock for shared memory coordination

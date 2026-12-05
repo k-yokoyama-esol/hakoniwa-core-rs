@@ -85,8 +85,8 @@ fn process_start_token(pid: i64) -> Result<StartToken, String> {
         return Err(format!("negative or zero pid {}", pid));
     }
     let path = format!("/proc/{}/stat", pid);
-    let line = std::fs::read_to_string(&path)
-        .map_err(|e| format!("failed to read {}: {}", path, e))?;
+    let line =
+        std::fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {}", path, e))?;
 
     // The command field (field 2) is wrapped in parentheses and may itself
     // contain spaces or closing parentheses. The C++ code locates the last
@@ -128,7 +128,9 @@ fn process_start_token(pid: i64) -> Result<StartToken, String> {
 /// for most live processes without elevated rights.
 #[cfg(windows)]
 fn process_start_token(pid: i64) -> Result<StartToken, String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
+    };
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -139,7 +141,10 @@ fn process_start_token(pid: i64) -> Result<StartToken, String> {
         if last_error == ERROR_INVALID_PARAMETER {
             return Err(format!("process {} does not exist", pid));
         }
-        return Err(format!("failed to open process {}: win32 error {}", pid, last_error));
+        return Err(format!(
+            "failed to open process {}: win32 error {}",
+            pid, last_error
+        ));
     }
     let mut creation = 0u64;
     let mut exit = 0u64;
@@ -158,7 +163,10 @@ fn process_start_token(pid: i64) -> Result<StartToken, String> {
     if ok == 0 {
         let last_error = unsafe { GetLastError() };
         if last_error == ERROR_ACCESS_DENIED {
-            return Err(format!("access denied reading start time of process {}", pid));
+            return Err(format!(
+                "access denied reading start time of process {}",
+                pid
+            ));
         }
         return Err(format!(
             "failed to read start time of process {}: win32 error {}",
@@ -180,9 +188,7 @@ fn process_start_token(pid: i64) -> Result<StartToken, String> {
 /// For a non-empty identity the caller sends a `kill(pid, 0)` probe and, when
 /// the process is reachable, compares the recorded start token against the
 /// token read from `/proc`.
-pub fn hako_check_process_identity(
-    identity: &HakoProcessIdentity,
-) -> HakoProcessIdentityStatus {
+pub fn hako_check_process_identity(identity: &HakoProcessIdentity) -> HakoProcessIdentityStatus {
     if identity.pid <= 0 || identity.start_token == 0 {
         return HakoProcessIdentityStatus::Unknown;
     }
@@ -214,8 +220,11 @@ pub fn hako_check_process_identity(
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
-        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, identity.pid as u32) };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, identity.pid as u32) };
         if handle.is_null() {
             let last_error = unsafe { GetLastError() };
             if last_error == ERROR_INVALID_PARAMETER {
@@ -331,8 +340,7 @@ mod tests {
     fn check_current_identity_is_alive() {
         // The current process must always be reachable and its start token must
         // match what `/proc` reports, so it is reported as `Alive`.
-        let identity =
-            HakoProcessIdentity::current().expect("current identity is capturable");
+        let identity = HakoProcessIdentity::current().expect("current identity is capturable");
         assert!(identity.pid > 0);
         assert!(identity.start_token != 0);
         assert_eq!(

@@ -8,9 +8,7 @@
 //! `std::string&` parameters and raw `u8` pointers for the C++ `char*`
 //! PDU buffers.
 
-use crate::types::hako_types::{
-    HakoPduChannelIdType, HakoSimulationAssetEventType, HakoTimeType,
-};
+use crate::types::hako_types::{HakoPduChannelIdType, HakoSimulationAssetEventType, HakoTimeType};
 
 /// Asset control surface (mirrors `hako::IHakoAssetController`).
 pub trait AssetController {
@@ -56,23 +54,63 @@ pub trait AssetController {
     fn create_pdu_channel(&mut self, channel_id: HakoPduChannelIdType, pdu_size: usize) -> bool;
     /// Create a logical PDU channel bound to a robot name. Mirrors
     /// `IHakoAssetController::create_pdu_lchannel`.
-    fn create_pdu_lchannel(&mut self, robo_name: &str, channel_id: HakoPduChannelIdType, pdu_size: usize) -> bool;
+    fn create_pdu_lchannel(
+        &mut self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_size: usize,
+    ) -> bool;
     /// Resolve a logical channel id. Mirrors
     /// `IHakoAssetController::get_pdu_channel`.
-    fn get_pdu_channel(&self, robo_name: &str, channel_id: HakoPduChannelIdType) -> HakoPduChannelIdType;
+    fn get_pdu_channel(
+        &self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+    ) -> HakoPduChannelIdType;
     /// Query whether a channel is dirty. Mirrors
     /// `IHakoAssetController::is_pdu_dirty`.
-    fn is_pdu_dirty(&self, asset_name: &str, robo_name: &str, channel_id: HakoPduChannelIdType) -> bool;
+    fn is_pdu_dirty(
+        &self,
+        asset_name: &str,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+    ) -> bool;
     /// Write PDU payload. Mirrors `IHakoAssetController::write_pdu`.
-    fn write_pdu(&self, asset_name: &str, robo_name: &str, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool;
+    fn write_pdu(
+        &self,
+        asset_name: &str,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *const u8,
+        len: usize,
+    ) -> bool;
     /// Write a PDU for an external consumer. Mirrors
     /// `IHakoAssetController::write_pdu_for_external`.
-    fn write_pdu_for_external(&self, robo_name: &str, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool;
+    fn write_pdu_for_external(
+        &self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *const u8,
+        len: usize,
+    ) -> bool;
     /// Read PDU payload. Mirrors `IHakoAssetController::read_pdu`.
-    fn read_pdu(&self, asset_name: &str, robo_name: &str, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool;
+    fn read_pdu(
+        &self,
+        asset_name: &str,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *mut u8,
+        len: usize,
+    ) -> bool;
     /// Read a PDU for an external consumer. Mirrors
     /// `IHakoAssetController::read_pdu_for_external`.
-    fn read_pdu_for_external(&self, robo_name: &str, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool;
+    fn read_pdu_for_external(
+        &self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *mut u8,
+        len: usize,
+    ) -> bool;
     /// Acknowledge a completed read. Mirrors
     /// `IHakoAssetController::notify_read_pdu_done`.
     fn notify_read_pdu_done(&self, asset_name: &str);
@@ -90,10 +128,22 @@ pub trait AssetController {
     fn is_pdu_created(&self) -> bool;
     /// Write a PDU without taking the channel lock. Mirrors
     /// `IHakoAssetController::write_pdu_nolock`.
-    fn write_pdu_nolock(&self, robo_name: &str, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool;
+    fn write_pdu_nolock(
+        &self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *const u8,
+        len: usize,
+    ) -> bool;
     /// Read a PDU without taking the channel lock. Mirrors
     /// `IHakoAssetController::read_pdu_nolock`.
-    fn read_pdu_nolock(&self, robo_name: &str, channel_id: HakoPduChannelIdType, pdu_data: *mut u8, len: usize) -> bool;
+    fn read_pdu_nolock(
+        &self,
+        robo_name: &str,
+        channel_id: HakoPduChannelIdType,
+        pdu_data: *mut u8,
+        len: usize,
+    ) -> bool;
 }
 
 /// Asset lifecycle callbacks (mirrors the C++ `AssetCallbackType`).
@@ -125,6 +175,10 @@ impl Default for AssetCallbacks {
         #[allow(clippy::transmute_null_to_fn)]
         #[allow(invalid_value)]
         let null: fn() = unsafe { core::mem::transmute::<usize, fn()>(0usize) };
-        Self { start: null, stop: null, reset: null }
+        Self {
+            start: null,
+            stop: null,
+            reset: null,
+        }
     }
 }

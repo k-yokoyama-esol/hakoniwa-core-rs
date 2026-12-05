@@ -1,7 +1,7 @@
 //! Base data structures for hakoniwa simulation
 
 use crate::types::hako_types::{
-    HakoTimeType, HakoAssetIdType, HakoFixedStringType, AssetCallbackType, HakoPduChannelIdType,
+    AssetCallbackType, HakoAssetIdType, HakoFixedStringType, HakoPduChannelIdType, HakoTimeType,
 };
 
 /// Time configuration for simulation
@@ -48,12 +48,24 @@ pub enum HakoAssetEventType {
 impl From<HakoAssetEventType> for crate::types::hako_types::HakoSimulationAssetEventType {
     fn from(event: HakoAssetEventType) -> Self {
         match event {
-            HakoAssetEventType::None => crate::types::hako_types::HakoSimulationAssetEventType::None,
-            HakoAssetEventType::Start => crate::types::hako_types::HakoSimulationAssetEventType::Start,
-            HakoAssetEventType::Stop => crate::types::hako_types::HakoSimulationAssetEventType::Stop,
-            HakoAssetEventType::Reset => crate::types::hako_types::HakoSimulationAssetEventType::Reset,
-            HakoAssetEventType::Error => crate::types::hako_types::HakoSimulationAssetEventType::Error,
-            HakoAssetEventType::Count => crate::types::hako_types::HakoSimulationAssetEventType::Count,
+            HakoAssetEventType::None => {
+                crate::types::hako_types::HakoSimulationAssetEventType::None
+            }
+            HakoAssetEventType::Start => {
+                crate::types::hako_types::HakoSimulationAssetEventType::Start
+            }
+            HakoAssetEventType::Stop => {
+                crate::types::hako_types::HakoSimulationAssetEventType::Stop
+            }
+            HakoAssetEventType::Reset => {
+                crate::types::hako_types::HakoSimulationAssetEventType::Reset
+            }
+            HakoAssetEventType::Error => {
+                crate::types::hako_types::HakoSimulationAssetEventType::Error
+            }
+            HakoAssetEventType::Count => {
+                crate::types::hako_types::HakoSimulationAssetEventType::Count
+            }
         }
     }
 }

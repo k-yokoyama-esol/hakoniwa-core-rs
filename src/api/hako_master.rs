@@ -22,7 +22,11 @@ pub trait MasterController {
 
     /// Set the simulation clock schedule. Mirrors
     /// `IHakoMasterController::set_config_simtime`.
-    fn set_config_simtime(&mut self, max_delay_time_usec: HakoTimeType, delta_time_usec: HakoTimeType);
+    fn set_config_simtime(
+        &mut self,
+        max_delay_time_usec: HakoTimeType,
+        delta_time_usec: HakoTimeType,
+    );
 
     /// Get the maximum inter-step delay, in microseconds. Mirrors
     /// `IHakoMasterController::get_max_deltay_time_usec`.

@@ -74,7 +74,10 @@ mod tests {
         // A very large timeout guarantees we never cross the deadline
         // immediately. Use a large but safe value to avoid `+` overflow in
         // debug builds (the C++ code wraps, but we don't want a panic here).
-        assert!(!hako_clock_is_timeout(now, 1 << 40), "far future should not time out");
+        assert!(
+            !hako_clock_is_timeout(now, 1 << 40),
+            "far future should not time out"
+        );
     }
 
     #[test]

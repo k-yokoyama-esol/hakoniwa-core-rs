@@ -20,8 +20,8 @@
 
 use crate::config::HAKO_CONFIG_MAX_SEM;
 use crate::hako::utils::hako_share::r#impl::hako_flock_wait::{
-    hako_flock_wait_checkpoint, hako_flock_wait_is_enabled, hako_flock_wait_now_ms, HakoFlockWaitError,
-    HakoFlockWaitErrorType,
+    hako_flock_wait_checkpoint, hako_flock_wait_is_enabled, hako_flock_wait_now_ms,
+    HakoFlockWaitError, HakoFlockWaitErrorType,
 };
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
@@ -133,9 +133,7 @@ impl HakoFlockObject {
                     Err(TryLockError::WouldBlock) => {
                         std::thread::sleep(std::time::Duration::from_millis(20))
                     }
-                    Err(TryLockError::Error(ref err))
-                        if err.kind() == ErrorKind::Interrupted =>
-                    {
+                    Err(TryLockError::Error(ref err)) if err.kind() == ErrorKind::Interrupted => {
                         std::thread::sleep(std::time::Duration::from_millis(20))
                     }
                     Err(_) => return Err(system_lock_error()),
@@ -169,7 +167,9 @@ impl HakoFlockObject {
                 Ok(())
             }
             Err(TryLockError::WouldBlock) => Err("busy"),
-            Err(TryLockError::Error(ref err)) if err.kind() == ErrorKind::Interrupted => Err("busy"),
+            Err(TryLockError::Error(ref err)) if err.kind() == ErrorKind::Interrupted => {
+                Err("busy")
+            }
             Err(_) => panic!("file-lock acquisition failed"),
         }
     }

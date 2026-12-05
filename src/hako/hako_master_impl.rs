@@ -5,14 +5,12 @@
 //! exactly one of these; it drives the simulation state machine and advances
 //! the world clock once per `execute()` call.
 
-use crate::data::hako_master_data::HakoMasterData;
-use crate::hako::hako_simevent_impl::HakoSimulationEventController;
-use crate::hako::core::simulation::time::hako_time::TheWorld;
-use crate::types::hako_types::{
-    HakoSimulationStateType, HakoTimeType,
-};
 use crate::api::hako_master::MasterController;
 use crate::config::HAKO_DATA_MAX_ASSET_NUM;
+use crate::data::hako_master_data::HakoMasterData;
+use crate::hako::core::simulation::time::hako_time::TheWorld;
+use crate::hako::hako_simevent_impl::HakoSimulationEventController;
+use crate::types::hako_types::{HakoSimulationStateType, HakoTimeType};
 
 /// Master controller (mirrors `hako::HakoMasterControllerImpl`).
 pub struct HakoMasterControllerImpl {
@@ -62,14 +60,18 @@ impl MasterController for HakoMasterControllerImpl {
         let is_changed = self.sim_event.do_event_handling();
         let next = *master.ref_state_nolock();
         if is_changed {
-            if (prev == HakoSimulationStateType::Runnable) && (next == HakoSimulationStateType::Running) {
+            if (prev == HakoSimulationStateType::Runnable)
+                && (next == HakoSimulationStateType::Running)
+            {
                 // FIX_PDU_CREATE_TIMING: the PDU segment was already created
                 // (and zeroed) by `create_pdu_data()` on the Start event, so
                 // here the conductor must only attach it (`load(false)` in the
                 // C++ reference). Calling `create_pdu_data()` again would
                 // re-zero the payload while assets are already writing.
                 master.load_pdu_data();
-            } else if (prev == HakoSimulationStateType::Resetting) && (next == HakoSimulationStateType::Stopped) {
+            } else if (prev == HakoSimulationStateType::Resetting)
+                && (next == HakoSimulationStateType::Stopped)
+            {
                 master.lock();
                 let timeset = master.ref_time_nolock();
                 timeset.current = 0;
@@ -80,9 +82,7 @@ impl MasterController for HakoMasterControllerImpl {
             }
         }
 
-        if next != HakoSimulationStateType::Running
-            || !master.get_pdu_data().is_simulation_mode()
-        {
+        if next != HakoSimulationStateType::Running || !master.get_pdu_data().is_simulation_mode() {
             return false;
         }
 
@@ -99,7 +99,11 @@ impl MasterController for HakoMasterControllerImpl {
         }
     }
 
-    fn set_config_simtime(&mut self, max_delay_time_usec: HakoTimeType, delta_time_usec: HakoTimeType) {
+    fn set_config_simtime(
+        &mut self,
+        max_delay_time_usec: HakoTimeType,
+        delta_time_usec: HakoTimeType,
+    ) {
         let the_world = Box::new(TheWorld::new(max_delay_time_usec, delta_time_usec));
         self.master().lock();
         {

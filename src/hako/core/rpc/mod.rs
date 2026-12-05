@@ -12,13 +12,13 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::data::hako_base_data::HakoAssetEventType;
 use crate::data::hako_master_data::HakoMasterData;
 use crate::hako::core::context::hako_context::HakoContext;
 use crate::hako::log::add as hako_log;
 use crate::hako::utils::hako_share::r#impl::hako_sem_flock;
 use crate::hako::utils::hako_string::hako_fixed2string;
 use crate::types::hako_types::HakoAssetIdType;
-use crate::data::hako_base_data::HakoAssetEventType;
 
 /// Wrapper around the raw master-data pointer so it can be moved into the
 /// asset proxy thread. The master-data segment lives for the lifetime of the
@@ -43,7 +43,11 @@ fn is_same_process(pid: u32) -> bool {
 // function is already safe to call with a non-null pointer. Marking the whole
 // public signature `unsafe fn` would break the call site (`rpc::notify`).
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn notify(master_data: *mut HakoMasterData, asset_id: HakoAssetIdType, event_id: HakoAssetEventType) {
+pub fn notify(
+    master_data: *mut HakoMasterData,
+    asset_id: HakoAssetIdType,
+    event_id: HakoAssetEventType,
+) {
     if master_data.is_null() {
         return;
     }
@@ -89,10 +93,7 @@ pub fn notify(master_data: *mut HakoMasterData, asset_id: HakoAssetIdType, event
                         file!(),
                         line!(),
                         "notify",
-                        &format!(
-                            "asset_id={}, notify:start",
-                            hako_fixed2string(&a.name)
-                        ),
+                        &format!("asset_id={}, notify:start", hako_fixed2string(&a.name)),
                     );
                     (a.callback.start)();
                 }
@@ -102,10 +103,7 @@ pub fn notify(master_data: *mut HakoMasterData, asset_id: HakoAssetIdType, event
                         file!(),
                         line!(),
                         "notify",
-                        &format!(
-                            "asset_id={}, notify:stop",
-                            hako_fixed2string(&a.name)
-                        ),
+                        &format!("asset_id={}, notify:stop", hako_fixed2string(&a.name)),
                     );
                     (a.callback.stop)();
                 }
@@ -115,10 +113,7 @@ pub fn notify(master_data: *mut HakoMasterData, asset_id: HakoAssetIdType, event
                         file!(),
                         line!(),
                         "notify",
-                        &format!(
-                            "asset_id={}, notify:reset",
-                            hako_fixed2string(&a.name)
-                        ),
+                        &format!("asset_id={}, notify:reset", hako_fixed2string(&a.name)),
                     );
                     (a.callback.reset)();
                 }
@@ -240,7 +235,11 @@ impl HakoInternalRpc {
     ///
     /// Loops: acquire the asset semaphore, read the shared event slot, and
     /// invoke the registered callback for the observed event.
-    fn proxy_thread(data: MasterDataPtr, map: HashMap<HakoAssetEventType, fn()>, asset_id: HakoAssetIdType) {
+    fn proxy_thread(
+        data: MasterDataPtr,
+        map: HashMap<HakoAssetEventType, fn()>,
+        asset_id: HakoAssetIdType,
+    ) {
         // SAFETY: `data.0` is the process-lifetime master-data segment; the
         // owning HakoInternalRpc joins this thread before the pointer dies.
         // One guarded borrow replaces the per-iteration raw derefs.

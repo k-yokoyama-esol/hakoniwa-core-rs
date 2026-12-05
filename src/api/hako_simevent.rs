@@ -30,7 +30,11 @@ pub trait SimeventController {
      * PDU inspectors
      */
     /// Resolve a logical channel id. Mirrors `IHakoSimulationEventController::get_pdu_channel`.
-    fn get_pdu_channel(&self, asset_name: &str, channel_id: HakoPduChannelIdType) -> HakoPduChannelIdType;
+    fn get_pdu_channel(
+        &self,
+        asset_name: &str,
+        channel_id: HakoPduChannelIdType,
+    ) -> HakoPduChannelIdType;
     /// Write a PDU payload. Mirrors `IHakoSimulationEventController::write_pdu`.
     fn write_pdu(&self, channel_id: HakoPduChannelIdType, pdu_data: *const u8, len: usize) -> bool;
     /// Read a PDU payload. Mirrors `IHakoSimulationEventController::read_pdu`.

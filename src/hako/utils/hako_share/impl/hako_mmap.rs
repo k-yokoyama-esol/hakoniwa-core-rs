@@ -80,14 +80,21 @@ pub unsafe fn hako_mmap_create(filepath: &Path, size: usize) -> *mut HakoMmapObj
     };
 
     if need_create {
-        let fd = libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_TRUNC | libc::O_RDWR, 0o644);
+        let fd = libc::open(
+            c_path.as_ptr(),
+            libc::O_CREAT | libc::O_TRUNC | libc::O_RDWR,
+            0o644,
+        );
         if fd < 0 {
             eprintln!("ERROR: can not create mmap file: {}", filepath.display());
             return std::ptr::null_mut();
         }
         let ret = libc::ftruncate(fd, size as libc::off64_t);
         if ret != 0 {
-            eprintln!("ERROR: can not set size of mmap file: {}", filepath.display());
+            eprintln!(
+                "ERROR: can not set size of mmap file: {}",
+                filepath.display()
+            );
             libc::close(fd);
             return std::ptr::null_mut();
         }
@@ -261,13 +268,19 @@ unsafe fn free_file_handle(ptr: *mut c_void) {
 /// detect the failure.
 #[cfg(not(unix))]
 pub unsafe fn hako_mmap_create(filepath: &Path, _size: usize) -> *mut HakoMmapObjectType {
-    eprintln!("ERROR: mmap backend is not supported on this platform: {}", filepath.display());
+    eprintln!(
+        "ERROR: mmap backend is not supported on this platform: {}",
+        filepath.display()
+    );
     std::ptr::null_mut()
 }
 
 #[cfg(not(unix))]
 pub unsafe fn hako_mmap_open(filepath: &Path) -> *mut HakoMmapObjectType {
-    eprintln!("ERROR: mmap backend is not supported on this platform: {}", filepath.display());
+    eprintln!(
+        "ERROR: mmap backend is not supported on this platform: {}",
+        filepath.display()
+    );
     std::ptr::null_mut()
 }
 

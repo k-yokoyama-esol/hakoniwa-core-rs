@@ -78,20 +78,35 @@ mod tests {
     fn health_names() {
         assert_eq!(master_lock_health_name(MasterLockHealth::Ok), "OK");
         assert_eq!(master_lock_health_name(MasterLockHealth::Abort), "ABORT");
-        assert_eq!(master_lock_health_name(MasterLockHealth::Unknown), "UNKNOWN");
+        assert_eq!(
+            master_lock_health_name(MasterLockHealth::Unknown),
+            "UNKNOWN"
+        );
     }
 
     #[test]
     fn state_names() {
-        assert_eq!(master_lock_state_name(MasterLockState::Unlocked), "UNLOCKED");
-        assert_eq!(master_lock_state_name(MasterLockState::Acquiring), "ACQUIRING");
+        assert_eq!(
+            master_lock_state_name(MasterLockState::Unlocked),
+            "UNLOCKED"
+        );
+        assert_eq!(
+            master_lock_state_name(MasterLockState::Acquiring),
+            "ACQUIRING"
+        );
         assert_eq!(master_lock_state_name(MasterLockState::Locked), "LOCKED");
-        assert_eq!(master_lock_state_name(MasterLockState::Releasing), "RELEASING");
+        assert_eq!(
+            master_lock_state_name(MasterLockState::Releasing),
+            "RELEASING"
+        );
     }
 
     #[test]
     fn unknown_cause_names() {
-        assert_eq!(master_lock_unknown_cause_name(MasterLockUnknownCause::None), "NONE");
+        assert_eq!(
+            master_lock_unknown_cause_name(MasterLockUnknownCause::None),
+            "NONE"
+        );
         assert_eq!(
             master_lock_unknown_cause_name(MasterLockUnknownCause::Identity),
             "IDENTITY"
@@ -112,6 +127,9 @@ mod tests {
             master_lock_unknown_cause_name(MasterLockUnknownCause::Contention),
             "CONTENTION"
         );
-        assert_eq!(master_lock_unknown_cause_name(MasterLockUnknownCause::System), "SYSTEM");
+        assert_eq!(
+            master_lock_unknown_cause_name(MasterLockUnknownCause::System),
+            "SYSTEM"
+        );
     }
 }
