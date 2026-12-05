@@ -54,7 +54,7 @@ pub fn notify(master_data: *mut HakoMasterData, asset_id: HakoAssetIdType, event
     // for the cross-process check below).
     // SAFETY: `master_data` is non-null (guarded above) and points at the
     // process-lifetime master-data segment.
-    let (asset_pid, asset) = unsafe {
+    let (asset_pid, semid, asset) = unsafe {
         let master = &mut *master_data;
         let ev = master
             .mut_get_asset_event_nolock(asset_id)
@@ -62,7 +62,9 @@ pub fn notify(master_data: *mut HakoMasterData, asset_id: HakoAssetIdType, event
         ev.event = event_id;
         ev.event_feedback = false;
         let pid = ev.pid;
-        (pid, master.get_asset(asset_id))
+        // Capture the master semid while the borrow is live; the
+        // cross-process wake-up below needs it after `asset` is consumed.
+        (pid, master.get_semid(), master.get_asset(asset_id))
     };
     match asset {
         Some(a) => {
@@ -75,10 +77,7 @@ pub fn notify(master_data: *mut HakoMasterData, asset_id: HakoAssetIdType, event
             // If the asset runs in another process, signal the semaphore and
             // return; the asset's proxy thread will pick up the event.
             if !HakoContext::new().is_same_pid(asset_pid as crate::types::hako_osdeps::PidType) {
-                hako_sem_flock::asset_up(
-                    unsafe { (*master_data).get_semid() },
-                    asset_id,
-                );
+                hako_sem_flock::asset_up(semid, asset_id);
                 return;
             }
 
@@ -198,7 +197,10 @@ impl HakoInternalRpc {
     /// No-op for in-process assets (the dispatcher calls callbacks directly);
     /// spawns a proxy thread for cross-process assets.
     pub fn start(&mut self) {
-        if !is_same_process(unsafe { (*self.master_data_).get_master_pid() }) {
+        // SAFETY: master-data pointer is valid for the process lifetime
+        // (same contract as `register_callback`/`stop`).
+        let master = unsafe { &*self.master_data_ };
+        if !is_same_process(master.get_master_pid()) {
             let data = MasterDataPtr(self.master_data_);
             let map = self.map_.lock().unwrap().clone();
             let asset_id = self.asset_id_;
@@ -230,13 +232,16 @@ impl HakoInternalRpc {
     /// Loops: acquire the asset semaphore, read the shared event slot, and
     /// invoke the registered callback for the observed event.
     fn proxy_thread(data: MasterDataPtr, map: HashMap<HakoAssetEventType, fn()>, asset_id: HakoAssetIdType) {
-        let master_data: *mut HakoMasterData = data.0;
-        let semid = unsafe { (*master_data).get_semid() };
+        // SAFETY: `data.0` is the process-lifetime master-data segment; the
+        // owning HakoInternalRpc joins this thread before the pointer dies.
+        // One guarded borrow replaces the per-iteration raw derefs.
+        let master = unsafe { &*data.0 };
+        let semid = master.get_semid();
 
         loop {
             hako_sem_flock::asset_down(semid, asset_id);
 
-            let ev = unsafe { (*master_data).get_asset_event_nolock(asset_id) };
+            let ev = master.get_asset_event_nolock(asset_id);
             match ev.map(|e| e.event) {
                 Some(HakoAssetEventType::Start)
                 | Some(HakoAssetEventType::Stop)
