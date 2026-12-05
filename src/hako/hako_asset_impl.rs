@@ -161,7 +161,7 @@ impl AssetController for HakoAssetControllerImpl {
 
     fn asset_unregister(&mut self, name: &str) -> bool {
         let ret = self.master().free_asset(name);
-        if ret {
+        if !ret {
             hako_log(
                 "ERROR",
                 file!(),

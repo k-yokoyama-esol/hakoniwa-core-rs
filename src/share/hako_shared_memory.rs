@@ -289,16 +289,19 @@ impl HakoSharedMemory {
         1
     }
 
-    /// Destroy (truncate + close) the shared-memory segment.
+    /// Destroy (unmap) the shared-memory segment, leaving the backing file on
+    /// disk.
     ///
-    /// Rust port of the C++ `destroy_memory`. The mmap is dropped (releasing the
-    /// mapping) and the backing file is truncated so a subsequent `create_memory`
-    /// starts from a clean slate. Returns an error if the file cannot be removed.
+    /// Rust port of the C++ `destroy_memory`: the mmap is dropped (releasing
+    /// the mapping) and the semaphore is released by the caller, exactly like
+    /// the FFI region contract in `hako_shm_destroy_memory`. The backing file
+    /// is deliberately NOT truncated — any other process still holding the
+    /// mapping would fault (SIGBUS) on its next touch. A subsequent
+    /// `create_memory` re-stamps the meta header and the caller zeroes the
+    /// payload in place, so no clean-slate truncation is required.
     pub fn destroy_memory(&mut self, _id: i32) -> Result<(), std::io::Error> {
-        // Drop the mmap (unmap), then truncate the backing file to zero size.
+        // Drop the mmap (unmap); the backing file stays in place.
         self.mmap = None;
-        let file = std::fs::OpenOptions::new().write(true).open(&self.path)?;
-        file.set_len(0)?;
         Ok(())
     }
 }

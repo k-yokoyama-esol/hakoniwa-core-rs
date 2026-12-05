@@ -674,10 +674,11 @@ impl HakoMasterData {
 
     /// Append a formatted log entry to the shared-memory log queue.
     ///
-    /// Mirrors the C++ `add_log()`: the queue index wraps through
-    /// `HAKO_LOGGER_LOGNUM`, entries are `vsnprintf`-bounded to
-    /// `HAKO_LOGGER_ENTRYSIZE` bytes, and the queue pointer is advanced under
-    /// the master lock.
+    /// Mirrors the C++ `add_log()`: entries are bounded to
+    /// `HAKO_LOGGER_ENTRYSIZE` bytes and the index advances under the master
+    /// lock. Once the queue holds `HAKO_LOGGER_LOGNUM` entries, further logs
+    /// are dropped (the C++ original stops the same way; the index does not
+    /// wrap).
     pub fn add_log(&self, format: &str, args: &[std::fmt::Arguments<'_>]) {
         if self.data().log.index as usize >= HAKO_LOGGER_LOGNUM {
             return;

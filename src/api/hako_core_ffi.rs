@@ -166,8 +166,9 @@ fn leak_cstring(value: &str) -> *const c_char {
 /// Create (and zero) the master-data segment. Mirrors C++
 /// `master_data_ptr->init(shm_type)` in `hako::init()`.
 ///
-/// Returns `false` when the segment cannot be created or the slot is already
-/// initialised (the C++ guard `master_data_ptr == nullptr`).
+/// Returns `false` only when the segment cannot be created. An already
+/// initialised slot succeeds (returns `true`) without re-creating the segment
+/// (the C++ guard `master_data_ptr == nullptr`).
 ///
 /// # Safety
 /// `shm_type` must be NULL or a valid NUL-terminated C string.
