@@ -1,6 +1,7 @@
 //! Master data structures and shared memory management
 
 use crate::config::{HAKO_ASSET_TIMEOUT_USEC, HAKO_FIXED_STRLEN_MAX, HAKO_LOGGER_ENTRYSIZE, HAKO_LOGGER_LOGNUM, HAKO_PDU_CHANNEL_MAX};
+use std::cmp::min;
 use crate::data::hako_base_data::{
     HakoAssetEntryEventType, HakoAssetEntryType, HakoAssetType, HakoPduChannelType,
     HakoPduChannelMapType, HakoTimeSetType, HakoTimeModeType,
@@ -707,7 +708,9 @@ impl HakoMasterData {
     ///
     /// Mirrors the C++ `print_log()`.
     pub fn print_log(&self) {
-        let index = self.data().log.index as usize;
+        // `log.index` lives in shared memory; clamp to the queue capacity so a
+        // corrupt value cannot drive the slice index out of bounds.
+        let index = min(self.data().log.index as usize, HAKO_LOGGER_LOGNUM);
         for i in 0..index {
             let entry = &self.data().log.data[i];
             let len = entry.iter().position(|&b| b == 0).unwrap_or(HAKO_LOGGER_ENTRYSIZE);

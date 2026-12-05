@@ -327,7 +327,11 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return -1;
         }
-        for i in 0..self.meta().channel_num as usize {
+        // `channel_num` lives in shared memory: a corrupt or ABI-mismatched
+        // segment could claim more channels than the fixed table holds, so
+        // clamp the scan to the table capacity instead of trusting it.
+        let channel_num = min(self.meta().channel_num as usize, HAKO_PDU_CHANNEL_MAX);
+        for i in 0..channel_num {
             let entry = &self.meta().channel_map[i];
             if entry.logical_channel_id != channel_id {
                 continue;
