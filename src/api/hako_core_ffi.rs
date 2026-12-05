@@ -839,26 +839,27 @@ fn fill_inspection(out: *mut HakoMasterLockInspection, value: &MasterLockInspect
         return;
     }
     // SAFETY: FFI contract — `out` is NULL or a writable
-    // `HakoMasterLockInspection`.
-    unsafe {
-        let reason = &mut (*out).reason;
-        for slot in reason.iter_mut() {
-            *slot = 0;
-        }
-        let bytes = value.reason.as_bytes();
-        let n = bytes.len().min(reason.len() - 1);
-        for (dst, src) in reason.iter_mut().zip(bytes[..n].iter().copied()) {
-            *dst = src as std::ffi::c_char;
-        }
-        reason[n] = 0;
-        (*out).health = value.health as i32;
-        (*out).state = value.state as i32;
-        (*out).counter = value.counter;
-        (*out).owner_pid = value.owner_pid;
-        (*out).owner_start_token = value.owner_start_token;
-        (*out).generation = value.generation;
-        (*out).unknown_cause = value.unknown_cause as i32;
+    // `HakoMasterLockInspection`. One guarded reference is taken here so the
+    // raw pointer is dereferenced exactly once; every field write below goes
+    // through it.
+    let out = unsafe { &mut *out };
+    let reason = &mut out.reason;
+    for slot in reason.iter_mut() {
+        *slot = 0;
     }
+    let bytes = value.reason.as_bytes();
+    let n = bytes.len().min(reason.len() - 1);
+    for (dst, src) in reason.iter_mut().zip(bytes[..n].iter().copied()) {
+        *dst = src as std::ffi::c_char;
+    }
+    reason[n] = 0;
+    out.health = value.health as i32;
+    out.state = value.state as i32;
+    out.counter = value.counter;
+    out.owner_pid = value.owner_pid;
+    out.owner_start_token = value.owner_start_token;
+    out.generation = value.generation;
+    out.unknown_cause = value.unknown_cause as i32;
 }
 
 fn outcome_code(attempt: &hako_sem_flock::MasterLockAttempt) -> i32 {
