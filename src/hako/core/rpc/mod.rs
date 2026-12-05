@@ -10,7 +10,8 @@
 //!    delivering those events when the asset lives in a different process.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::data::hako_base_data::HakoAssetEventType;
 use crate::data::hako_master_data::HakoMasterData;
@@ -58,17 +59,32 @@ pub fn notify(
     // for the cross-process check below).
     // SAFETY: `master_data` is non-null (guarded above) and points at the
     // process-lifetime master-data segment.
-    let (asset_pid, semid, asset) = unsafe {
+    let captured = unsafe {
         let master = &mut *master_data;
-        let ev = master
-            .mut_get_asset_event_nolock(asset_id)
-            .expect("event slot should be allocated");
-        ev.event = event_id;
-        ev.event_feedback = false;
-        let pid = ev.pid;
-        // Capture the master semid while the borrow is live; the
-        // cross-process wake-up below needs it after `asset` is consumed.
-        (pid, master.get_semid(), master.get_asset(asset_id))
+        match master.mut_get_asset_event_nolock(asset_id) {
+            Some(ev) => {
+                ev.event = event_id;
+                ev.event_feedback = false;
+                let pid = ev.pid;
+                // Capture the master semid while the borrow is live; the
+                // cross-process wake-up below needs it after `asset` is consumed.
+                Some((pid, master.get_semid(), master.get_asset(asset_id)))
+            }
+            None => None,
+        }
+    };
+    // The conductor can free an asset slot concurrently (asset-timeout
+    // unregister); a missing slot is a lost notify, not a panic — the caller
+    // (simevent start/stop/reset) runs across the cxx boundary.
+    let Some((asset_pid, semid, asset)) = captured else {
+        hako_log(
+            "WARN",
+            file!(),
+            line!(),
+            "notify",
+            &format!("asset_id={} event slot is not allocated", asset_id),
+        );
+        return;
     };
     match asset {
         Some(a) => {
@@ -139,11 +155,15 @@ pub fn notify(
 /// that polls the master-data event slot and calls the matching callback.
 pub struct HakoInternalRpc {
     /// Map of HAKO_CONFIG asset event ids to their registered callbacks.
-    map_: Mutex<HashMap<HakoAssetEventType, fn()>>,
+    /// Shared with the proxy thread (via `Arc`) so callbacks registered after
+    /// `start()` are still visible to it.
+    map_: Arc<Mutex<HashMap<HakoAssetEventType, fn()>>>,
     /// Id of the owning asset.
     asset_id_: HakoAssetIdType,
     /// Raw pointer to the shared master data segment.
     master_data_: *mut HakoMasterData,
+    /// Termination flag for the proxy thread, set by `stop()`.
+    running_: Option<Arc<AtomicBool>>,
     /// Handle to the proxy thread, present only for cross-process assets.
     proxy_thread_: Option<std::thread::JoinHandle<()>>,
 }
@@ -152,9 +172,10 @@ impl HakoInternalRpc {
     /// Create a new RPC controller for `asset_id` backed by `master_data`.
     pub fn new(asset_id_: HakoAssetIdType, master_data_: *mut HakoMasterData) -> Self {
         HakoInternalRpc {
-            map_: Mutex::new(HashMap::new()),
+            map_: Arc::new(Mutex::new(HashMap::new())),
             asset_id_,
             master_data_,
+            running_: None,
             proxy_thread_: None,
         }
     }
@@ -206,10 +227,12 @@ impl HakoInternalRpc {
         let master = self.master();
         if !is_same_process(master.get_master_pid()) {
             let data = MasterDataPtr(self.master_data_);
-            let map = self.map_.lock().unwrap().clone();
+            let map = Arc::clone(&self.map_);
+            let running = Arc::new(AtomicBool::new(true));
+            self.running_ = Some(Arc::clone(&running));
             let asset_id = self.asset_id_;
             self.proxy_thread_ = Some(std::thread::spawn(move || {
-                HakoInternalRpc::proxy_thread(data, map, asset_id);
+                HakoInternalRpc::proxy_thread(data, map, asset_id, running);
             }));
         }
     }
@@ -219,11 +242,24 @@ impl HakoInternalRpc {
     /// For cross-process assets, releases the asset semaphore and joins the
     /// proxy thread.
     pub fn stop(&mut self) {
-        // The proxy thread is joined below before this object is dropped, so
-        // the segment borrow stays valid through `asset_up`.
-        let master = self.master();
-        if !is_same_process(master.get_master_pid()) {
-            hako_sem_flock::asset_up(master.get_semid(), self.asset_id_);
+        // Take what the proxy shutdown needs before touching `self` fields
+        // again: the segment borrow ends with this block.
+        let (cross_process, semid) = {
+            let master = self.master();
+            (
+                !is_same_process(master.get_master_pid()),
+                master.get_semid(),
+            )
+        };
+        if cross_process {
+            // Clear the termination flag first, then post the semaphore once
+            // so a thread blocked in `asset_down` wakes, observes the flag,
+            // and exits; without this the join below would block forever when
+            // a Stop callback returns without exiting the process.
+            if let Some(running) = self.running_.take() {
+                running.store(false, Ordering::Release);
+            }
+            hako_sem_flock::asset_up(semid, self.asset_id_);
             if let Some(handle) = self.proxy_thread_.take() {
                 let _ = handle.join();
             }
@@ -233,12 +269,15 @@ impl HakoInternalRpc {
 
     /// The proxy-thread entrypoint for cross-process assets.
     ///
-    /// Loops: acquire the asset semaphore, read the shared event slot, and
-    /// invoke the registered callback for the observed event.
+    /// Loops while `running` stays set: acquire the asset semaphore, read the
+    /// shared event slot, and invoke the registered callback for the observed
+    /// event. `stop()` clears the flag and posts the semaphore to break the
+    /// blocking `asset_down`.
     fn proxy_thread(
         data: MasterDataPtr,
-        map: HashMap<HakoAssetEventType, fn()>,
+        map: Arc<Mutex<HashMap<HakoAssetEventType, fn()>>>,
         asset_id: HakoAssetIdType,
+        running: Arc<AtomicBool>,
     ) {
         // SAFETY: `data.0` is the process-lifetime master-data segment; the
         // owning HakoInternalRpc joins this thread before the pointer dies.
@@ -246,20 +285,22 @@ impl HakoInternalRpc {
         let master = unsafe { &*data.0 };
         let semid = master.get_semid();
 
-        loop {
+        while running.load(Ordering::Acquire) {
             hako_sem_flock::asset_down(semid, asset_id);
-
-            let ev = master.get_asset_event_nolock(asset_id);
-            match ev.map(|e| e.event) {
+            if !running.load(Ordering::Acquire) {
+                break;
+            }
+            let event = master.get_asset_event_nolock(asset_id).map(|e| e.event);
+            if matches!(
+                event,
                 Some(HakoAssetEventType::Start)
-                | Some(HakoAssetEventType::Stop)
-                | Some(HakoAssetEventType::Reset) => {
-                    let cb = map.get(&ev.unwrap().event).copied();
-                    if let Some(cb) = cb {
-                        cb();
-                    }
+                    | Some(HakoAssetEventType::Stop)
+                    | Some(HakoAssetEventType::Reset)
+            ) {
+                let cb = map.lock().unwrap().get(&event.unwrap()).copied();
+                if let Some(cb) = cb {
+                    cb();
                 }
-                _ => {}
             }
         }
     }
