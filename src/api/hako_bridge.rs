@@ -177,6 +177,57 @@ pub struct Simevent(*mut bridge::HakoSimulationEventController);
 #[repr(transparent)]
 pub struct Asset(*mut bridge::HakoAssetControllerImpl);
 
+// Each handle wraps a raw pointer into the process-lifetime Rust controller
+// captured by the `create_*` factories. The `get`/`get_mut` accessors are the
+// single place that turns that pointer into a reference, so the 30+ method
+// thunks below call ordinary safe methods instead of repeating an
+// `unsafe { (&mut *handle.0) }` deref. The receiver matches (a `&mut Master`
+// thunk calls `get_mut`, a `&Master` thunk calls `get`), so the borrow checker
+// still enforces exclusive access — no `mut_from_ref` seam is needed here.
+
+impl Master {
+    #[inline]
+    fn get(&self) -> &bridge::HakoMasterControllerImpl {
+        // SAFETY: `self.0` is the controller pointer captured by
+        // `create_master` from a process-lifetime `OnceLock`; the C++ side
+        // never frees the handle, so it stays valid.
+        unsafe { &*self.0 }
+    }
+    #[inline]
+    fn get_mut(&mut self) -> &mut bridge::HakoMasterControllerImpl {
+        // SAFETY: see `get`; the `&mut self` receiver is the sole live borrow.
+        unsafe { &mut *self.0 }
+    }
+}
+
+impl Simevent {
+    #[inline]
+    fn get(&self) -> &bridge::HakoSimulationEventController {
+        // SAFETY: `self.0` is the controller pointer captured by
+        // `get_simevent_controller` from a process-lifetime `OnceLock`.
+        unsafe { &*self.0 }
+    }
+    #[inline]
+    fn get_mut(&mut self) -> &mut bridge::HakoSimulationEventController {
+        // SAFETY: see `get`; the `&mut self` receiver is the sole live borrow.
+        unsafe { &mut *self.0 }
+    }
+}
+
+impl Asset {
+    #[inline]
+    fn get(&self) -> &bridge::HakoAssetControllerImpl {
+        // SAFETY: `self.0` is the controller pointer captured by
+        // `create_asset_controller` from a process-lifetime `OnceLock`.
+        unsafe { &*self.0 }
+    }
+    #[inline]
+    fn get_mut(&mut self) -> &mut bridge::HakoAssetControllerImpl {
+        // SAFETY: see `get`; the `&mut self` receiver is the sole live borrow.
+        unsafe { &mut *self.0 }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Factories
 //
@@ -234,19 +285,19 @@ pub fn get_simevent_controller() -> *const Simevent {
 // ---------------------------------------------------------------------------
 
 fn master_execute(master: &mut Master) -> bool {
-    unsafe { (&mut *master.0).execute() }
+    master.get_mut().execute()
 }
 
 fn master_set_config_simtime(master: &mut Master, max_delay: i64, delta: i64) {
-    unsafe { (&mut *master.0).set_config_simtime(max_delay, delta) }
+    master.get_mut().set_config_simtime(max_delay, delta)
 }
 
 fn master_get_max_deltay_time_usec(master: &Master) -> i64 {
-    unsafe { &*master.0 }.get_max_deltay_time_usec()
+    master.get().get_max_deltay_time_usec()
 }
 
 fn master_get_delta_time_usec(master: &Master) -> i64 {
-    unsafe { &*master.0 }.get_delta_time_usec()
+    master.get().get_delta_time_usec()
 }
 
 // ---------------------------------------------------------------------------
@@ -254,47 +305,47 @@ fn master_get_delta_time_usec(master: &Master) -> i64 {
 // ---------------------------------------------------------------------------
 
 fn simevent_state(simevent: &Simevent) -> ffi::SimState {
-    unsafe { (&*simevent.0).state().into() }
+    simevent.get().state().into()
 }
 
 fn simevent_start(simevent: &mut Simevent) -> bool {
-    unsafe { (&mut *simevent.0).start() }
+    simevent.get_mut().start()
 }
 
 fn simevent_stop(simevent: &mut Simevent) -> bool {
-    unsafe { (&mut *simevent.0).stop() }
+    simevent.get_mut().stop()
 }
 
 fn simevent_reset(simevent: &mut Simevent) -> bool {
-    unsafe { (&mut *simevent.0).reset() }
+    simevent.get_mut().reset()
 }
 
 fn simevent_assets(simevent: &Simevent, assets: &mut Vec<String>) {
-    unsafe { (&*simevent.0).assets(assets); }
+    simevent.get().assets(assets);
 }
 
 fn simevent_get_pdu_channel(simevent: &Simevent, asset_name: &str, channel_id: i32) -> i32 {
-    unsafe { (&*simevent.0).get_pdu_channel(asset_name, channel_id) }
+    simevent.get().get_pdu_channel(asset_name, channel_id)
 }
 
 fn simevent_write_pdu(simevent: &Simevent, channel_id: i32, pdu_data: *const u8, len: usize) -> bool {
-    unsafe { (&*simevent.0).write_pdu(channel_id, pdu_data, len) }
+    simevent.get().write_pdu(channel_id, pdu_data, len)
 }
 
 fn simevent_read_pdu(simevent: &Simevent, channel_id: i32, pdu_data: *mut u8, len: usize) -> bool {
-    unsafe { (&*simevent.0).read_pdu(channel_id, pdu_data, len) }
+    simevent.get().read_pdu(channel_id, pdu_data, len)
 }
 
 fn simevent_pdu_size(simevent: &Simevent, channel_id: i32) -> usize {
-    unsafe { (&*simevent.0).pdu_size(channel_id) }
+    simevent.get().pdu_size(channel_id)
 }
 
 fn simevent_print_master_data(simevent: &mut Simevent) {
-    unsafe { (&mut *simevent.0).print_master_data() }
+    simevent.get_mut().print_master_data()
 }
 
 fn simevent_print_memory_log(simevent: &mut Simevent) {
-    unsafe { (&mut *simevent.0).print_memory_log() }
+    simevent.get_mut().print_memory_log()
 }
 
 // ---------------------------------------------------------------------------
@@ -303,47 +354,47 @@ fn simevent_print_memory_log(simevent: &mut Simevent) {
 
 fn asset_register(asset: &mut Asset, name: &str, cb: &ffi::AssetCallbacksBridge) -> bool {
     let callbacks = translate_callbacks(cb);
-    unsafe { (&mut *asset.0).asset_register(name, callbacks) }
+    asset.get_mut().asset_register(name, callbacks)
 }
 
 fn asset_register_polling(asset: &mut Asset, name: &str) -> bool {
-    unsafe { (&mut *asset.0).asset_register_polling(name) }
+    asset.get_mut().asset_register_polling(name)
 }
 
 fn asset_get_event(asset: &Asset, name: &str) -> ffi::AssetEvent {
-    unsafe { (&*asset.0).asset_get_event(name).into() }
+    asset.get().asset_get_event(name).into()
 }
 
 fn asset_unregister(asset: &mut Asset, name: &str) -> bool {
-    unsafe { (&mut *asset.0).asset_unregister(name) }
+    asset.get_mut().asset_unregister(name)
 }
 
 fn asset_notify_simtime(asset: &mut Asset, name: &str, simtime: i64) {
-    unsafe { (&mut *asset.0).notify_simtime(name, simtime) }
+    asset.get_mut().notify_simtime(name, simtime)
 }
 
 fn asset_get_worldtime(asset: &Asset) -> i64 {
-    unsafe { (&*asset.0).get_worldtime() }
+    asset.get().get_worldtime()
 }
 
 fn asset_get_min_asset_time(asset: &Asset) -> i64 {
-    unsafe { (&*asset.0).get_min_asset_time() }
+    asset.get().get_min_asset_time()
 }
 
 fn asset_start_feedback(asset: &mut Asset, asset_name: &str, is_ok: bool) -> bool {
-    unsafe { (&mut *asset.0).start_feedback(asset_name, is_ok) }
+    asset.get_mut().start_feedback(asset_name, is_ok)
 }
 
 fn asset_stop_feedback(asset: &mut Asset, asset_name: &str, is_ok: bool) -> bool {
-    unsafe { (&mut *asset.0).stop_feedback(asset_name, is_ok) }
+    asset.get_mut().stop_feedback(asset_name, is_ok)
 }
 
 fn asset_reset_feedback(asset: &mut Asset, asset_name: &str, is_ok: bool) -> bool {
-    unsafe { (&mut *asset.0).reset_feedback(asset_name, is_ok) }
+    asset.get_mut().reset_feedback(asset_name, is_ok)
 }
 
 fn asset_create_pdu_channel(asset: &mut Asset, channel_id: i32, pdu_size: usize) -> bool {
-    unsafe { (&mut *asset.0).create_pdu_channel(channel_id, pdu_size) }
+    asset.get_mut().create_pdu_channel(channel_id, pdu_size)
 }
 
 fn asset_create_pdu_lchannel(
@@ -352,11 +403,11 @@ fn asset_create_pdu_lchannel(
     channel_id: i32,
     pdu_size: usize,
 ) -> bool {
-    unsafe { (&mut *asset.0).create_pdu_lchannel(robo_name, channel_id, pdu_size) }
+    asset.get_mut().create_pdu_lchannel(robo_name, channel_id, pdu_size)
 }
 
 fn asset_get_pdu_channel(asset: &Asset, robo_name: &str, channel_id: i32) -> i32 {
-    unsafe { (&*asset.0).get_pdu_channel(robo_name, channel_id) }
+    asset.get().get_pdu_channel(robo_name, channel_id)
 }
 
 fn asset_is_pdu_dirty(
@@ -365,7 +416,7 @@ fn asset_is_pdu_dirty(
     robo_name: &str,
     channel_id: i32,
 ) -> bool {
-    unsafe { (&*asset.0).is_pdu_dirty(asset_name, robo_name, channel_id) }
+    asset.get().is_pdu_dirty(asset_name, robo_name, channel_id)
 }
 
 fn asset_write_pdu(
@@ -376,7 +427,7 @@ fn asset_write_pdu(
     pdu_data: *const u8,
     len: usize,
 ) -> bool {
-    unsafe { (&*asset.0).write_pdu(asset_name, robo_name, channel_id, pdu_data, len) }
+    asset.get().write_pdu(asset_name, robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_write_pdu_for_external(
@@ -386,7 +437,7 @@ fn asset_write_pdu_for_external(
     pdu_data: *const u8,
     len: usize,
 ) -> bool {
-    unsafe { (&*asset.0).write_pdu_for_external(robo_name, channel_id, pdu_data, len) }
+    asset.get().write_pdu_for_external(robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_read_pdu(
@@ -397,7 +448,7 @@ fn asset_read_pdu(
     pdu_data: *mut u8,
     len: usize,
 ) -> bool {
-    unsafe { (&*asset.0).read_pdu(asset_name, robo_name, channel_id, pdu_data, len) }
+    asset.get().read_pdu(asset_name, robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_read_pdu_for_external(
@@ -407,7 +458,7 @@ fn asset_read_pdu_for_external(
     pdu_data: *mut u8,
     len: usize,
 ) -> bool {
-    unsafe { (&*asset.0).read_pdu_for_external(robo_name, channel_id, pdu_data, len) }
+    asset.get().read_pdu_for_external(robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_write_pdu_nolock(
@@ -417,7 +468,7 @@ fn asset_write_pdu_nolock(
     pdu_data: *const u8,
     len: usize,
 ) -> bool {
-    unsafe { (&*asset.0).write_pdu_nolock(robo_name, channel_id, pdu_data, len) }
+    asset.get().write_pdu_nolock(robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_read_pdu_nolock(
@@ -427,27 +478,27 @@ fn asset_read_pdu_nolock(
     pdu_data: *mut u8,
     len: usize,
 ) -> bool {
-    unsafe { (&*asset.0).read_pdu_nolock(robo_name, channel_id, pdu_data, len) }
+    asset.get().read_pdu_nolock(robo_name, channel_id, pdu_data, len)
 }
 
 fn asset_notify_read_pdu_done(asset: &Asset, asset_name: &str) {
-    unsafe { (&*asset.0).notify_read_pdu_done(asset_name); }
+    asset.get().notify_read_pdu_done(asset_name);
 }
 
 fn asset_notify_write_pdu_done(asset: &Asset, asset_name: &str) {
-    unsafe { (&*asset.0).notify_write_pdu_done(asset_name); }
+    asset.get().notify_write_pdu_done(asset_name);
 }
 
 fn asset_is_pdu_sync_mode(asset: &Asset, asset_name: &str) -> bool {
-    unsafe { (&*asset.0).is_pdu_sync_mode(asset_name) }
+    asset.get().is_pdu_sync_mode(asset_name)
 }
 
 fn asset_is_simulation_mode(asset: &Asset) -> bool {
-    unsafe { (&*asset.0).is_simulation_mode() }
+    asset.get().is_simulation_mode()
 }
 
 fn asset_is_pdu_created(asset: &Asset) -> bool {
-    unsafe { (&*asset.0).is_pdu_created() }
+    asset.get().is_pdu_created()
 }
 
 // ---------------------------------------------------------------------------
