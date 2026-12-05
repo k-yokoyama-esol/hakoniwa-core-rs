@@ -164,6 +164,19 @@ impl HakoInternalRpc {
         }
     }
 
+    /// Shared reference to the master-data segment.
+    ///
+    /// The single safe accessor through which every read of the raw
+    /// `master_data_` pointer flows: the pointer stays private and the deref
+    /// happens exactly here.
+    #[inline]
+    fn master(&self) -> &HakoMasterData {
+        // SAFETY: `master_data_` points at the process-lifetime master-data
+        // segment, set in `new()` and valid for the whole life of this object
+        // (the C++ owner drops `HakoInternalRpc` before detaching the segment).
+        unsafe { &*self.master_data_ }
+    }
+
     /// Register the callback invoked for a given HAKO_CONFIG asset event.
     ///
     /// Mirrors `IHakoInternalRpc::register_callback`. Cross-process assets
@@ -182,9 +195,7 @@ impl HakoInternalRpc {
 
         // Cross-process assets live in a different segment; acquire the asset
         // semaphore so the proxy thread can read the event slot.
-        // SAFETY: `self.master_data_` is non-null (guarded above) and points
-        // at the process-lifetime master-data segment.
-        let master = unsafe { &*self.master_data_ };
+        let master = self.master();
         if !is_same_process(master.get_master_pid()) {
             hako_sem_flock::asset_down(master.get_semid(), self.asset_id_);
         }
@@ -197,9 +208,7 @@ impl HakoInternalRpc {
     /// No-op for in-process assets (the dispatcher calls callbacks directly);
     /// spawns a proxy thread for cross-process assets.
     pub fn start(&mut self) {
-        // SAFETY: master-data pointer is valid for the process lifetime
-        // (same contract as `register_callback`/`stop`).
-        let master = unsafe { &*self.master_data_ };
+        let master = self.master();
         if !is_same_process(master.get_master_pid()) {
             let data = MasterDataPtr(self.master_data_);
             let map = self.map_.lock().unwrap().clone();
@@ -215,9 +224,9 @@ impl HakoInternalRpc {
     /// For cross-process assets, releases the asset semaphore and joins the
     /// proxy thread.
     pub fn stop(&mut self) {
-        // SAFETY: master-data pointer is valid for the process lifetime; the
-        // proxy thread is joined below before this object is dropped.
-        let master = unsafe { &*self.master_data_ };
+        // The proxy thread is joined below before this object is dropped, so
+        // the segment borrow stays valid through `asset_up`.
+        let master = self.master();
         if !is_same_process(master.get_master_pid()) {
             hako_sem_flock::asset_up(master.get_semid(), self.asset_id_);
             if let Some(handle) = self.proxy_thread_.take() {
