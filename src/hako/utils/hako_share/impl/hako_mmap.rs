@@ -26,6 +26,27 @@ pub struct HakoMmapObjectType {
     pub obj: *mut c_void,
 }
 
+impl HakoMmapObjectType {
+    /// Mapped-bytes pointer of a live handle, or null when `handle` is null.
+    ///
+    /// Safe funnel for the raw-handle read: the only unsafety is turning a
+    /// non-null handle into a reference, valid for handles returned by
+    /// [`hako_mmap_create`]/[`hako_mmap_open`] that are not yet destroyed.
+    // The deref sits inside a guarded `unsafe` block after the null check, so
+    // the signature stays a safe `fn` (mirrors the C++ accessor style).
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    #[inline]
+    pub fn addr(handle: *mut HakoMmapObjectType) -> *mut c_void {
+        if handle.is_null() {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: non-null `handle` is a live handle from hako_mmap_create /
+            // hako_mmap_open and not yet destroyed (module FFI contract).
+            unsafe { (*handle).mmap_addr }
+        }
+    }
+}
+
 // The C++ `HakoMmapFileHandleObjectType` owns the fd and size and is pointed to
 // by `HakoMmapObjectType::obj`. Rust owns the whole handle for its lifetime.
 // Only the POSIX backend has a live file-descriptor handle to own.

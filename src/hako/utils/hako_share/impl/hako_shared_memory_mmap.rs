@@ -245,7 +245,7 @@ impl SharedMemoryMmap {
             return Err(SharedMemoryError::MmapOpenFailed { key });
         }
 
-        let shared_memory = unsafe { (*mmap_obj).mmap_addr };
+        let shared_memory = HakoMmapObjectType::addr(mmap_obj);
         if shared_memory.is_null() {
             unsafe { hako_mmap_destroy(mmap_obj) };
             return Err(SharedMemoryError::MmapOpenFailed { key });
@@ -317,7 +317,7 @@ impl SharedMemoryMmap {
                 return Err(SharedMemoryError::MmapOpenFailed { key });
             }
 
-            let shared_memory = unsafe { (*mmap_obj).mmap_addr };
+            let shared_memory = HakoMmapObjectType::addr(mmap_obj);
             log_dbg(format!("load_memory_shmid key={} mmap_obj={:?} shared_memory={:?}", key, mmap_obj, shared_memory));
             if shared_memory.is_null() {
                 unsafe { hako_mmap_close(mmap_obj) };
@@ -325,6 +325,13 @@ impl SharedMemoryMmap {
             }
 
             let metap = shared_memory as *mut SharedMemoryMetaDataType;
+
+            // Header fields captured by the validation block below while the
+            // region is guaranteed mapped. Definite-assignment analysis proves
+            // they are set on every path that reaches `info` below (every
+            // mismatch returns early).
+            let found_shm_id: i32;
+            let found_sem_id: i32;
 
             // Safety: `metap` points inside the mmap we just opened.
             unsafe {
@@ -335,6 +342,11 @@ impl SharedMemoryMmap {
                 let found_magic = (*metap).magic;
                 let found_version = (*metap).version;
                 let found_data_size = (*metap).data_size;
+                // Read the remaining header fields here too: `hako_mmap_close`
+                // below would unmap the region, so reading them any later than
+                // inside this block would need a second unsafe deref.
+                found_shm_id = (*metap).shm_id;
+                found_sem_id = (*metap).sem_id;
                 if found_magic != HAKO_SHM_MAGIC {
                     hako_mmap_close(mmap_obj);
                     return Err(SharedMemoryError::MagicMismatch {
@@ -363,9 +375,9 @@ impl SharedMemoryMmap {
 
             let info = SharedMemoryInfoType {
                 addr: metap,
-                shm_id: unsafe { (*metap).shm_id },
+                shm_id: found_shm_id,
                 mmap_obj,
-                sem_id: unsafe { (*metap).sem_id },
+                sem_id: found_sem_id,
             };
             self.shared_memory_map.insert(key, info);
         }

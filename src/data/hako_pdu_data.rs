@@ -19,16 +19,24 @@ use std::sync::atomic::Ordering;
 /// which reaches for `std::atomic_ref`/`__atomic_*` at every access. All
 /// atomic access to those fields goes through these helpers so that the
 /// spin-handshake and version counters below have well-defined semantics.
-// Note: `from_ptr` is `unsafe`; every call site below lives inside an
-// `unsafe` block.
+// Reinterpret a plain shared-memory `bool`/`u32` field as an atomic view.
+// `from_ptr` is `unsafe` (it trusts the pointer is aligned and points at a
+// live atomic-compatible cell); the pointer always comes from
+// `ptr::addr_of!(self.meta_mut().<field>)`, i.e. an in-bounds field of the
+// mapped struct, so the safety condition holds at every call site. The unsafe
+// is encapsulated here so callers read/write through ordinary safe methods.
 macro_rules! shm_bool {
     ($p:expr) => {
-        ::std::sync::atomic::AtomicBool::from_ptr($p as *const bool as *mut bool)
+        // SAFETY: `$p` is `addr_of!` of a `bool` field of the mapped meta-data
+        // struct (aligned, in-bounds, valid for the segment lifetime).
+        unsafe { ::std::sync::atomic::AtomicBool::from_ptr($p as *const bool as *mut bool) }
     };
 }
 macro_rules! shm_u32 {
     ($p:expr) => {
-        ::std::sync::atomic::AtomicU32::from_ptr($p as *const u32 as *mut u32)
+        // SAFETY: `$p` is `addr_of!` of a `u32` field of the mapped meta-data
+        // struct (aligned, in-bounds, valid for the segment lifetime).
+        unsafe { ::std::sync::atomic::AtomicU32::from_ptr($p as *const u32 as *mut u32) }
     };
 }
 
@@ -158,6 +166,40 @@ impl HakoPduData {
         }
     }
 
+    /// Shared reference to the mapped PDU meta-data struct.
+    ///
+    /// The single read accessor through which every field read in this module
+    /// flows, so the raw `pdu_meta_data` pointer stays private and the deref
+    /// happens exactly here. Callers guard on `pdu_meta_data.is_null()` before
+    /// reading; the backing master-data segment is mapped for the process
+    /// lifetime, so the reference is valid for `&self`.
+    #[inline]
+    fn meta(&self) -> &HakoPduMetaDataType {
+        // SAFETY: non-null (checked by callers) and the segment outlives
+        // `self`.
+        unsafe { &*self.pdu_meta_data }
+    }
+
+    /// Mutable reference to the mapped PDU meta-data struct.
+    ///
+    /// Takes `&self` (not `&mut self`) to mirror the C++ `HakoPduData`, whose
+    /// `const` methods mutate the mapped segment: cross-process writes are
+    /// serialized by the master lock and the per-channel busy flags, not by
+    /// Rust's borrow checker. The returned `&mut` aliases the shared segment —
+    /// the same aliasing contract the C++ reference relies on — so callers must
+    /// hold the master lock (or the channel-table busy flag) for compound
+    /// updates. The deref is centralized here; see [`Self::meta`] for validity.
+    // Intentional `&self` -> `&mut` seam: the mapped segment is shared state
+    // mutated under the master lock / busy flags (C++ `const`-mutation parity),
+    // so Rust's exclusive-borrow invariant is enforced by those locks instead.
+    #[allow(clippy::mut_from_ref)]
+    #[inline]
+    fn meta_mut(&self) -> &mut HakoPduMetaDataType {
+        // SAFETY: see `meta()`; mutation is serialized by the master lock /
+        // busy flags (C++ parity).
+        unsafe { &mut *self.pdu_meta_data }
+    }
+
     /// Total payload size of the currently-configured channels.
     #[inline]
     fn pdu_total_size(&self) -> u64 {
@@ -166,7 +208,7 @@ impl HakoPduData {
         }
         let mut total: u64 = 0;
         for i in 0..HAKO_PDU_CHANNEL_MAX {
-            let ch_size = unsafe { (*self.pdu_meta_data).channel[i].size };
+            let ch_size = self.meta().channel[i].size;
             if ch_size > u64::MAX - total {
                 return u64::MAX;
             }
@@ -185,12 +227,16 @@ impl HakoPduData {
         let mut guard = self.channel_cache.lock().unwrap();
         guard.map.clear();
         for i in 0..HAKO_PDU_CHANNEL_MAX {
-            let entry = unsafe { &(*self.pdu_meta_data).channel_map[i] };
+            let entry = &self.meta().channel_map[i];
             if entry.robo_name.len == 0 {
                 continue;
             }
-            let raw = ptr::slice_from_raw_parts(entry.robo_name.data.as_ptr(), entry.robo_name.len as usize);
-            let name = unsafe { &*raw };
+            // Bounds-checked slice of the fixed C-string buffer: also guards
+            // against a corrupt `len` larger than the array (shared memory is
+            // external input).
+            let Some(name) = entry.robo_name.data.get(..entry.robo_name.len as usize) else {
+                continue;
+            };
             let robo_name = String::from_utf8_lossy(name).to_string();
             guard.map.insert((robo_name, entry.logical_channel_id), i);
         }
@@ -206,10 +252,8 @@ impl HakoPduData {
         }
         // The master-data segment is mapped once per process; the channel table
         // lives inside it and is protected by the channel-table busy flag.
-        unsafe {
-            (*self.pdu_meta_data).channel[channel_id as usize].size = size as u64;
-            (*self.pdu_meta_data).channel_num += 1;
-        }
+        self.meta_mut().channel[channel_id as usize].size = size as u64;
+        self.meta_mut().channel_num += 1;
         true
     }
 
@@ -235,18 +279,16 @@ impl HakoPduData {
         if self.is_exist_channel(robo_name, channel_id) {
             return true;
         }
-        let new_channel_id = unsafe { (*self.pdu_meta_data).channel_num } as usize;
+        let new_channel_id = self.meta().channel_num as usize;
         if new_channel_id >= HAKO_PDU_CHANNEL_MAX {
             return false;
         }
-        if unsafe { (*self.pdu_meta_data).channel[new_channel_id].size } == 0 {
-            unsafe {
-                let _ = hako_string2fixed(robo_name, &mut (*self.pdu_meta_data).channel_map[new_channel_id].robo_name);
-                (*self.pdu_meta_data).channel_map[new_channel_id].logical_channel_id = channel_id;
-                (*self.pdu_meta_data).channel[new_channel_id].size = size as u64;
-            }
+        if self.meta().channel[new_channel_id].size == 0 {
+            let _ = hako_string2fixed(robo_name, &mut self.meta_mut().channel_map[new_channel_id].robo_name);
+            self.meta_mut().channel_map[new_channel_id].logical_channel_id = channel_id;
+            self.meta_mut().channel[new_channel_id].size = size as u64;
             self.rebuild_channel_index();
-            unsafe { (*self.pdu_meta_data).channel_num += 1; }
+            self.meta_mut().channel_num += 1;
             return true;
         }
         false
@@ -265,26 +307,24 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return -1;
         }
-        unsafe {
-            for i in 0..(*self.pdu_meta_data).channel_num as usize {
-                let entry = &(*self.pdu_meta_data).channel_map[i];
-                if entry.logical_channel_id != channel_id {
-                    continue;
-                }
-                let len = entry.robo_name.len as usize;
-                if len != robo_name.len() {
-                    continue;
-                }
-                // `.data` is a fixed C-string array member, so it can never
-                // be null; only the byte comparison is meaningful.
-                if robo_name.as_bytes()[..len] != entry.robo_name.data[..len]
-                {
-                    continue;
-                }
-                let mut guard = self.channel_cache.lock().unwrap();
-                guard.map.insert((robo_name.to_string(), channel_id), i);
-                return i as HakoPduChannelIdType;
+        for i in 0..self.meta().channel_num as usize {
+            let entry = &self.meta().channel_map[i];
+            if entry.logical_channel_id != channel_id {
+                continue;
             }
+            let len = entry.robo_name.len as usize;
+            if len != robo_name.len() {
+                continue;
+            }
+            // `.data` is a fixed C-string array member, so it can never
+            // be null; only the byte comparison is meaningful.
+            if robo_name.as_bytes()[..len] != entry.robo_name.data[..len]
+            {
+                continue;
+            }
+            let mut guard = self.channel_cache.lock().unwrap();
+            guard.map.insert((robo_name.to_string(), channel_id), i);
+            return i as HakoPduChannelIdType;
         }
         -1
     }
@@ -312,9 +352,7 @@ impl HakoPduData {
             None => return,
         };
 
-        unsafe {
-            (*self.pdu_meta_data).mode = HakoTimeModeType::Asset;
-        }
+        self.meta_mut().mode = HakoTimeModeType::Asset;
 
         let total_size = self.pdu_total_size();
         // `pdu_total_size` saturates to `u64::MAX` on overflow; reject that and
@@ -337,15 +375,17 @@ impl HakoPduData {
         if datap.is_null() {
             return;
         }
+        self.meta_mut().asset_num = asset_num as i32;
+        let mut off: u64 = 0;
+        for i in 0..HAKO_PDU_CHANNEL_MAX {
+            self.meta_mut().channel[i].offset = off;
+            off += self.meta_mut().channel[i].size;
+        }
+        // SAFETY: `datap` is the locked, non-null base of the ID_1 segment
+        // sized `total_size_usize` (grown above); zeroing the payload region
+        // so a fresh start (and a restart, where the file is reused rather
+        // than truncated) begins clean.
         unsafe {
-            (*self.pdu_meta_data).asset_num = asset_num as i32;
-            let mut off: u64 = 0;
-            for i in 0..HAKO_PDU_CHANNEL_MAX {
-                (*self.pdu_meta_data).channel[i].offset = off;
-                off += (*self.pdu_meta_data).channel[i].size;
-            }
-            // Zero the whole payload region so a fresh start (and a restart,
-            // where the file is reused rather than truncated) begins clean.
             ptr::write_bytes(datap, 0, total_size_usize);
         }
         self.asset_shmp.unlock_memory(HAKO_SHARED_MEMORY_ID_1);
@@ -414,26 +454,28 @@ impl HakoPduData {
             return;
         }
         let total_size = self.pdu_total_size();
-        unsafe {
-            (*self.pdu_meta_data).pdu_sync_asset_id = 0;
-            (*self.pdu_meta_data).mode = HakoTimeModeType::Asset;
-            for i in 0..HAKO_DATA_MAX_ASSET_NUM {
-                (*self.pdu_meta_data).asset_pdu_check_status[i] = false;
-                for j in 0..HAKO_PDU_CHANNEL_MAX {
-                    (*self.pdu_meta_data).atomic_is_rbusy[i][j] = false;
-                    (*self.pdu_meta_data).atomic_pdu_read_version[i][j] = 0;
-                }
+        self.meta_mut().pdu_sync_asset_id = 0;
+        self.meta_mut().mode = HakoTimeModeType::Asset;
+        for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+            self.meta_mut().asset_pdu_check_status[i] = false;
+            for j in 0..HAKO_PDU_CHANNEL_MAX {
+                self.meta_mut().atomic_is_rbusy[i][j] = false;
+                self.meta_mut().atomic_pdu_read_version[i][j] = 0;
             }
-            for i in 0..HAKO_PDU_CHANNEL_MAX {
-                if i == 0 {
-                    (*self.pdu_meta_data).atomic_is_channel_table_busy = false;
-                }
-                (*self.pdu_meta_data).atomic_is_rbusy_for_external[i] = false;
-                (*self.pdu_meta_data).atomic_is_dirty[i] = false;
-                (*self.pdu_meta_data).atomic_is_wbusy[i] = false;
-                (*self.pdu_meta_data).atomic_pdu_write_version[i] = 0;
+        }
+        for i in 0..HAKO_PDU_CHANNEL_MAX {
+            if i == 0 {
+                self.meta_mut().atomic_is_channel_table_busy = false;
             }
-            if total_size != u64::MAX && total_size <= usize::MAX as u64 {
+            self.meta_mut().atomic_is_rbusy_for_external[i] = false;
+            self.meta_mut().atomic_is_dirty[i] = false;
+            self.meta_mut().atomic_is_wbusy[i] = false;
+            self.meta_mut().atomic_pdu_write_version[i] = 0;
+        }
+        // SAFETY: `self.pdu_` is the mapped payload base and `total_size`
+        // is its in-bounds size (null/overflow guarded here and by `create`).
+        if total_size != u64::MAX && total_size <= usize::MAX as u64 {
+            unsafe {
                 ptr::write_bytes(self.pdu_, 0, total_size as usize);
             }
         }
@@ -454,7 +496,7 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return false;
         }
-        let asset_num = unsafe { (*self.pdu_meta_data).asset_num };
+        let asset_num = self.meta().asset_num;
         asset_num != 0
     }
 
@@ -470,7 +512,7 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return;
         }
-        let asset_num = unsafe { (*self.pdu_meta_data).asset_num };
+        let asset_num = self.meta().asset_num;
         if self.pdu_.is_null() && asset_num > 0 {
             let _ = self.load();
         }
@@ -483,12 +525,10 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return false;
         }
-        unsafe {
-            if (*self.pdu_meta_data).mode == HakoTimeModeType::Master {
-                return false;
-            }
-            !(*self.pdu_meta_data).asset_pdu_check_status[asset_id as usize]
+        if self.meta().mode == HakoTimeModeType::Master {
+            return false;
         }
+        !self.meta().asset_pdu_check_status[asset_id as usize]
     }
 
     /// Whether simulation (master) mode is enabled.
@@ -498,7 +538,7 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return false;
         }
-        let mode = unsafe { (*self.pdu_meta_data).mode };
+        let mode = self.meta().mode;
         mode == HakoTimeModeType::Master
     }
 
@@ -509,74 +549,62 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return false;
         }
-        unsafe {
-            let read_ver = shm_u32!(ptr::addr_of!(
-                (*self.pdu_meta_data).atomic_pdu_read_version[asset_id as usize][channel_id as usize]
-            )).load(Ordering::Acquire);
-            let write_ver = shm_u32!(ptr::addr_of!(
-                (*self.pdu_meta_data).atomic_pdu_write_version[channel_id as usize]
-            )).load(Ordering::Acquire);
-            read_ver != write_ver
-        }
+        let read_ver = shm_u32!(ptr::addr_of!(
+            self.meta_mut().atomic_pdu_read_version[asset_id as usize][channel_id as usize]
+        )).load(Ordering::Acquire);
+        let write_ver = shm_u32!(ptr::addr_of!(
+            self.meta_mut().atomic_pdu_write_version[channel_id as usize]
+        )).load(Ordering::Acquire);
+        read_ver != write_ver
     }
 
     /// Whether any reader (asset or external) is reading `channel_id`.
     ///
     /// Rust port of the C++ `is_pdu_rbusy()`.
     fn is_pdu_rbusy(&self, channel_id: HakoPduChannelIdType) -> bool {
-        unsafe {
+        if shm_bool!(ptr::addr_of!(
+            self.meta_mut().atomic_is_rbusy_for_external[channel_id as usize]
+        )).load(Ordering::Acquire) {
+            return true;
+        }
+        for i in 0..HAKO_DATA_MAX_ASSET_NUM {
             if shm_bool!(ptr::addr_of!(
-                (*self.pdu_meta_data).atomic_is_rbusy_for_external[channel_id as usize]
+                self.meta_mut().atomic_is_rbusy[i][channel_id as usize]
             )).load(Ordering::Acquire) {
                 return true;
             }
-            for i in 0..HAKO_DATA_MAX_ASSET_NUM {
-                if shm_bool!(ptr::addr_of!(
-                    (*self.pdu_meta_data).atomic_is_rbusy[i][channel_id as usize]
-                )).load(Ordering::Acquire) {
-                    return true;
-                }
-            }
-            false
         }
+        false
     }
 
     /// Whether a writer is writing `channel_id`.
     ///
     /// Rust port of the C++ `is_pdu_wbusy()`.
     fn is_pdu_wbusy(&self, channel_id: HakoPduChannelIdType) -> bool {
-        unsafe {
-            shm_bool!(ptr::addr_of!(
-                (*self.pdu_meta_data).atomic_is_wbusy[channel_id as usize]
-            )).load(Ordering::Acquire)
-        }
+        shm_bool!(ptr::addr_of!(
+            self.meta_mut().atomic_is_wbusy[channel_id as usize]
+        )).load(Ordering::Acquire)
     }
 
     #[inline]
     fn set_pdu_wbusy_status(&self, channel_id: HakoPduChannelIdType, busy: bool) {
-        unsafe {
-            shm_bool!(ptr::addr_of!(
-                (*self.pdu_meta_data).atomic_is_wbusy[channel_id as usize]
-            )).store(busy, Ordering::Release);
-        }
+        shm_bool!(ptr::addr_of!(
+            self.meta_mut().atomic_is_wbusy[channel_id as usize]
+        )).store(busy, Ordering::Release);
     }
 
     #[inline]
     fn set_pdu_rbusy_status(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType, busy: bool) {
-        unsafe {
-            shm_bool!(ptr::addr_of!(
-                (*self.pdu_meta_data).atomic_is_rbusy[asset_id as usize][channel_id as usize]
-            )).store(busy, Ordering::Release);
-        }
+        shm_bool!(ptr::addr_of!(
+            self.meta_mut().atomic_is_rbusy[asset_id as usize][channel_id as usize]
+        )).store(busy, Ordering::Release);
     }
 
     #[inline]
     fn set_pdu_rbusy_status_for_external(&self, channel_id: HakoPduChannelIdType, busy: bool) {
-        unsafe {
-            shm_bool!(ptr::addr_of!(
-                (*self.pdu_meta_data).atomic_is_rbusy_for_external[channel_id as usize]
-            )).store(busy, Ordering::Release);
-        }
+        shm_bool!(ptr::addr_of!(
+            self.meta_mut().atomic_is_rbusy_for_external[channel_id as usize]
+        )).store(busy, Ordering::Release);
     }
 
     /// Write `len` bytes into `channel_id` with the wbusy/rbusy handshake,
@@ -590,44 +618,49 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
-        unsafe {
-            if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
-                return false;
-            }
-            if len > (*self.pdu_meta_data).channel[channel_id as usize].size as usize {
-                return false;
-            }
-            if self.pdu_.is_null() {
-                // FIX_PDU_CREATE_TIMING: the C++ reference refuses to lazily
-                // load on the locking path; callers must ensure_loaded() first.
-                return false;
-            }
-            self.set_pdu_wbusy_status(channel_id, true);
-            let mut spins: u32 = 0;
-            while self.is_pdu_rbusy(channel_id) {
-                cpu_relax_backoff(&mut spins);
-            }
-            // IHakoAssetExtension::on_pdu_data_before_write: the C++ pro recv-event
-            // hook returns false when the channel's recv_flag is still pending
-            // (the reader has not consumed the previous write), applying
-            // backpressure. With no hook registered this allows the write.
-            if !crate::data::hako_pdu_hooks::fire_on_pdu_data_before_write(channel_id) {
-                self.set_pdu_wbusy_status(channel_id, false);
-                return false;
-            }
-            let off = (*self.pdu_meta_data).channel[channel_id as usize].offset as usize;
-            ptr::copy_nonoverlapping(pdu_data, self.pdu_.add(off), len);
-            shm_bool!(ptr::addr_of!(
-                (*self.pdu_meta_data).atomic_is_dirty[channel_id as usize]
-            )).store(true, Ordering::Release);
-            shm_u32!(ptr::addr_of!(
-                (*self.pdu_meta_data).atomic_pdu_write_version[channel_id as usize]
-            )).fetch_add(1, Ordering::Release);
-            // IHakoAssetExtension::on_pdu_data_write: sets the recv-event
-            // recv_flag that hako_asset_check_data_recv_event() observes.
-            crate::data::hako_pdu_hooks::fire_on_pdu_data_write(channel_id);
-            self.set_pdu_wbusy_status(channel_id, false);
+        if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+            return false;
         }
+        if len > self.meta_mut().channel[channel_id as usize].size as usize {
+            return false;
+        }
+        if self.pdu_.is_null() {
+            // FIX_PDU_CREATE_TIMING: the C++ reference refuses to lazily
+            // load on the locking path; callers must ensure_loaded() first.
+            return false;
+        }
+        self.set_pdu_wbusy_status(channel_id, true);
+        let mut spins: u32 = 0;
+        while self.is_pdu_rbusy(channel_id) {
+            cpu_relax_backoff(&mut spins);
+        }
+        // IHakoAssetExtension::on_pdu_data_before_write: the C++ pro recv-event
+        // hook returns false when the channel's recv_flag is still pending
+        // (the reader has not consumed the previous write), applying
+        // backpressure. With no hook registered this allows the write.
+        if !crate::data::hako_pdu_hooks::fire_on_pdu_data_before_write(channel_id) {
+            self.set_pdu_wbusy_status(channel_id, false);
+            return false;
+        }
+        let off = self.meta_mut().channel[channel_id as usize].offset as usize;
+        // SAFETY: `len` <= the channel size (checked above) and channels are
+        // laid out inside the `total_size` payload region mapped at `pdu_`
+        // (non-null, checked above), so `pdu_ + off .. + len` stays in bounds.
+        // `pdu_data` is non-null and points at `len` readable bytes per the
+        // FFI contract.
+        unsafe {
+            ptr::copy_nonoverlapping(pdu_data, self.pdu_.add(off), len);
+        }
+        shm_bool!(ptr::addr_of!(
+            self.meta_mut().atomic_is_dirty[channel_id as usize]
+        )).store(true, Ordering::Release);
+        shm_u32!(ptr::addr_of!(
+            self.meta_mut().atomic_pdu_write_version[channel_id as usize]
+        )).fetch_add(1, Ordering::Release);
+        // IHakoAssetExtension::on_pdu_data_write: sets the recv-event
+        // recv_flag that hako_asset_check_data_recv_event() observes.
+        crate::data::hako_pdu_hooks::fire_on_pdu_data_write(channel_id);
+        self.set_pdu_wbusy_status(channel_id, false);
         true
     }
 
@@ -642,39 +675,41 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
-        unsafe {
-            if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
-                return false;
-            }
-            if len > (*self.pdu_meta_data).channel[channel_id as usize].size as usize {
-                return false;
-            }
-            if self.pdu_.is_null() {
-                // FIX_PDU_CREATE_TIMING: see write_pdu().
-                return false;
-            }
-            // READER waits until the WRITER is done (wbusy=false) in order to
-            // avoid the two sides waiting for each other (mirrors C++).
-            let mut spins: u32 = 0;
-            loop {
-                self.set_pdu_rbusy_status(asset_id, channel_id, true);
-                if self.is_pdu_wbusy(channel_id) {
-                    self.set_pdu_rbusy_status(asset_id, channel_id, false);
-                    cpu_relax_backoff(&mut spins);
-                    continue;
-                }
-                break;
-            }
-            let off = (*self.pdu_meta_data).channel[channel_id as usize].offset as usize;
-            ptr::copy_nonoverlapping(self.pdu_.add(off), pdu_data, len);
-            let write_ver = shm_u32!(ptr::addr_of!(
-                (*self.pdu_meta_data).atomic_pdu_write_version[channel_id as usize]
-            )).load(Ordering::Acquire);
-            shm_u32!(ptr::addr_of!(
-                (*self.pdu_meta_data).atomic_pdu_read_version[asset_id as usize][channel_id as usize]
-            )).store(write_ver, Ordering::Release);
-            self.set_pdu_rbusy_status(asset_id, channel_id, false);
+        if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+            return false;
         }
+        if len > self.meta_mut().channel[channel_id as usize].size as usize {
+            return false;
+        }
+        if self.pdu_.is_null() {
+            // FIX_PDU_CREATE_TIMING: see write_pdu().
+            return false;
+        }
+        // READER waits until the WRITER is done (wbusy=false) in order to
+        // avoid the two sides waiting for each other (mirrors C++).
+        let mut spins: u32 = 0;
+        loop {
+            self.set_pdu_rbusy_status(asset_id, channel_id, true);
+            if self.is_pdu_wbusy(channel_id) {
+                self.set_pdu_rbusy_status(asset_id, channel_id, false);
+                cpu_relax_backoff(&mut spins);
+                continue;
+            }
+            break;
+        }
+        let off = self.meta_mut().channel[channel_id as usize].offset as usize;
+        // SAFETY: in-bounds payload slice as in `write_pdu`; `pdu_data` is a
+        // non-null writable buffer of `len` bytes per the FFI contract.
+        unsafe {
+            ptr::copy_nonoverlapping(self.pdu_.add(off), pdu_data, len);
+        }
+        let write_ver = shm_u32!(ptr::addr_of!(
+            self.meta_mut().atomic_pdu_write_version[channel_id as usize]
+        )).load(Ordering::Acquire);
+        shm_u32!(ptr::addr_of!(
+            self.meta_mut().atomic_pdu_read_version[asset_id as usize][channel_id as usize]
+        )).store(write_ver, Ordering::Release);
+        self.set_pdu_rbusy_status(asset_id, channel_id, false);
         true
     }
 
@@ -689,16 +724,16 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
-        unsafe {
-            if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
-                return false;
-            }
-            if len > (*self.pdu_meta_data).channel[channel_id as usize].size as usize {
-                return false;
-            }
-            if self.pdu_.is_null() {
-                return false;
-            }
+        if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+            return false;
+        }
+        if len > self.meta_mut().channel[channel_id as usize].size as usize {
+            return false;
+        }
+        if self.pdu_.is_null() {
+            return false;
+        }
+        {
             let mut spins: u32 = 0;
             loop {
                 self.set_pdu_rbusy_status_for_external(channel_id, true);
@@ -709,10 +744,14 @@ impl HakoPduData {
                 }
                 break;
             }
-            let off = (*self.pdu_meta_data).channel[channel_id as usize].offset as usize;
-            ptr::copy_nonoverlapping(self.pdu_.add(off), pdu_data, len);
-            self.set_pdu_rbusy_status_for_external(channel_id, false);
         }
+        let off = self.meta_mut().channel[channel_id as usize].offset as usize;
+        // SAFETY: in-bounds payload slice as in `write_pdu`; `pdu_data` is a
+        // non-null writable buffer of `len` bytes per the FFI contract.
+        unsafe {
+            ptr::copy_nonoverlapping(self.pdu_.add(off), pdu_data, len);
+        }
+        self.set_pdu_rbusy_status_for_external(channel_id, false);
         true
     }
 
@@ -784,20 +823,18 @@ impl HakoPduData {
         if asset_id >= HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType {
             return;
         }
-        unsafe {
-            if (*self.pdu_meta_data).mode == HakoTimeModeType::Master {
-                return;
+        if self.meta().mode == HakoTimeModeType::Master {
+            return;
+        }
+        self.meta_mut().asset_pdu_check_status[asset_id as usize] = true;
+        let mut count: usize = 0;
+        for i in 0..HAKO_DATA_MAX_ASSET_NUM {
+            if self.meta().asset_pdu_check_status[i] {
+                count += 1;
             }
-            (*self.pdu_meta_data).asset_pdu_check_status[asset_id as usize] = true;
-            let mut count: usize = 0;
-            for i in 0..HAKO_DATA_MAX_ASSET_NUM {
-                if (*self.pdu_meta_data).asset_pdu_check_status[i] {
-                    count += 1;
-                }
-            }
-            if count >= (*self.pdu_meta_data).asset_num as usize {
-                (*self.pdu_meta_data).mode = HakoTimeModeType::Master;
-            }
+        }
+        if count >= self.meta().asset_num as usize {
+            self.meta_mut().mode = HakoTimeModeType::Master;
         }
     }
 
@@ -808,12 +845,10 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return 0;
         }
-        unsafe {
-            if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
-                return 0;
-            }
-            (*self.pdu_meta_data).channel[channel_id as usize].size as usize
+        if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+            return 0;
         }
+        self.meta().channel[channel_id as usize].size as usize
     }
 
     /// Read `len` bytes from `channel_id` without taking the channel lock.
@@ -836,9 +871,9 @@ impl HakoPduData {
             if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
                 return false;
             }
-            let ch_size = (*self.pdu_meta_data).channel[channel_id as usize].size as usize;
+            let ch_size = self.meta_mut().channel[channel_id as usize].size as usize;
             let copy_len = min(len, ch_size);
-            let off = (*self.pdu_meta_data).channel[channel_id as usize].offset as usize;
+            let off = self.meta_mut().channel[channel_id as usize].offset as usize;
             ptr::copy_nonoverlapping(
                 self.pdu_.add(off),
                 pdu_data,
@@ -868,16 +903,16 @@ impl HakoPduData {
             if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
                 return false;
             }
-            let ch_size = (*self.pdu_meta_data).channel[channel_id as usize].size as usize;
+            let ch_size = self.meta_mut().channel[channel_id as usize].size as usize;
             let copy_len = min(len, ch_size);
-            let off = (*self.pdu_meta_data).channel[channel_id as usize].offset as usize;
+            let off = self.meta_mut().channel[channel_id as usize].offset as usize;
             ptr::copy_nonoverlapping(
                 pdu_data,
                 self.pdu_.add(off),
                 copy_len,
             );
-            let _ = *ptr::addr_of!((*self.pdu_meta_data).atomic_pdu_write_version[channel_id as usize]);
-            let _ = *ptr::addr_of!((*self.pdu_meta_data).atomic_is_dirty[channel_id as usize]);
+            let _ = *ptr::addr_of!(self.meta_mut().atomic_pdu_write_version[channel_id as usize]);
+            let _ = *ptr::addr_of!(self.meta_mut().atomic_is_dirty[channel_id as usize]);
         }
         true
     }
