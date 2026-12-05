@@ -1391,4 +1391,33 @@ mod tests {
         assert_eq!(hako_master_ref_state_nolock(), -1);
         assert!(!hako_pdu_read_spin_lock(0, 0));
     }
+
+    /// A negative channel id — what `hako_pdu_get_channel` returns for an
+    /// unknown channel — must be rejected by every PDU entry point instead of
+    /// wrapping to a huge `usize` and panicking through the FFI boundary.
+    #[test]
+    fn negative_channel_and_asset_ids_are_rejected() {
+        let _serial = master_test_lock();
+        let _cfg = TestConfig::new();
+        // SAFETY: NULL shm_type is allowed (defaults to "mmap").
+        assert!(unsafe { hako_master_create(std::ptr::null()) });
+
+        let payload = [0u8; 8];
+        let mut out = [0u8; 8];
+        // SAFETY: buffers point at 8 readable/writable bytes; ids are invalid.
+        assert!(!unsafe { hako_pdu_write(-1, payload.as_ptr(), payload.len()) });
+        // SAFETY: as above.
+        assert!(!unsafe { hako_pdu_read(0, -1, out.as_mut_ptr(), out.len()) });
+        // SAFETY: as above.
+        assert!(!unsafe { hako_pdu_read_for_external(-1, out.as_mut_ptr(), out.len()) });
+        assert!(!hako_pdu_read_spin_lock(0, -1));
+        assert!(!hako_pdu_read_spin_unlock(0, -1));
+        // A negative asset id with a valid channel is fine for the external
+        // slot (asset_id < 0 selects it), but a huge negative asset id with
+        // the per-asset path is rejected by the in-bounds checks above.
+        assert!(hako_pdu_read_spin_lock(-1, 0));
+        assert!(hako_pdu_read_spin_unlock(-1, 0));
+
+        hako_master_destroy();
+    }
 }

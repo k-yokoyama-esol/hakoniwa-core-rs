@@ -42,6 +42,26 @@ macro_rules! shm_u32 {
 
 /// Spin-and-yield backoff, mirroring the C++ `hako_cpu_relax_backoff()`:
 /// pause the CPU pipeline, and after 64 spins yield the thread.
+/// Whether `channel_id` is a usable channel index.
+///
+/// The upper bound alone is not enough: the C++ lookup helpers return -1 for
+/// an unknown channel (`hako::data::HakoPduData::get_pdu_channel`), and a
+/// negative id casts to a huge `usize` and panics the slice index. Callers on
+/// the FFI/cxx paths hand these ids straight in, so both bounds are checked.
+#[inline]
+fn channel_in_bounds(channel_id: HakoPduChannelIdType) -> bool {
+    channel_id >= 0 && (channel_id as usize) < HAKO_PDU_CHANNEL_MAX
+}
+
+/// Whether `asset_id` is a usable asset index. See [`channel_in_bounds`] for
+/// why the lower bound matters.
+#[inline]
+fn asset_in_bounds(asset_id: HakoAssetIdType) -> bool {
+    asset_id >= 0 && (asset_id as usize) < HAKO_DATA_MAX_ASSET_NUM
+}
+
+/// Spin-and-yield backoff, mirroring the C++ `hako_cpu_relax_backoff()`:
+/// pause the CPU pipeline, and after 64 spins yield the thread.
 #[inline]
 fn cpu_relax_backoff(spins: &mut u32) {
     crate::data::hako_base_data::atomic_ops::cpu_relax();
@@ -247,7 +267,7 @@ impl HakoPduData {
     ///
     /// Rust port of the C++ `create_channel()`.
     pub fn create_channel(&self, channel_id: HakoPduChannelIdType, size: usize) -> bool {
-        if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+        if !channel_in_bounds(channel_id) {
             return false;
         }
         // The master-data segment is mapped once per process; the channel table
@@ -525,6 +545,9 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return false;
         }
+        if !asset_in_bounds(asset_id) {
+            return false;
+        }
         if self.meta().mode == HakoTimeModeType::Master {
             return false;
         }
@@ -547,6 +570,9 @@ impl HakoPduData {
     /// Rust port of the C++ `is_pdu_dirty()`.
     pub fn is_pdu_dirty(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType) -> bool {
         if self.pdu_meta_data.is_null() {
+            return false;
+        }
+        if !channel_in_bounds(channel_id) || !asset_in_bounds(asset_id) {
             return false;
         }
         let read_ver = shm_u32!(ptr::addr_of!(
@@ -618,7 +644,7 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
-        if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+        if !channel_in_bounds(channel_id) {
             return false;
         }
         if len > self.meta_mut().channel[channel_id as usize].size as usize {
@@ -675,7 +701,7 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
-        if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+        if !channel_in_bounds(channel_id) || !asset_in_bounds(asset_id) {
             return false;
         }
         if len > self.meta_mut().channel[channel_id as usize].size as usize {
@@ -724,7 +750,7 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() || pdu_data.is_null() {
             return false;
         }
-        if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+        if !channel_in_bounds(channel_id) {
             return false;
         }
         if len > self.meta_mut().channel[channel_id as usize].size as usize {
@@ -763,7 +789,10 @@ impl HakoPduData {
     /// no writer holds the channel, so the caller can read the payload
     /// race-free, then must call [`Self::read_pdu_spin_unlock`].
     pub fn read_pdu_spin_lock(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType) -> bool {
-        if self.pdu_meta_data.is_null() || channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+        if self.pdu_meta_data.is_null() || !channel_in_bounds(channel_id) {
+            return false;
+        }
+        if asset_id >= 0 && !asset_in_bounds(asset_id) {
             return false;
         }
         let external = asset_id < 0;
@@ -792,7 +821,10 @@ impl HakoPduData {
     ///
     /// Rust port of the C++ `read_pdu_spin_unlock()`.
     pub fn read_pdu_spin_unlock(&self, asset_id: HakoAssetIdType, channel_id: HakoPduChannelIdType) -> bool {
-        if self.pdu_meta_data.is_null() || channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+        if self.pdu_meta_data.is_null() || !channel_in_bounds(channel_id) {
+            return false;
+        }
+        if asset_id >= 0 && !asset_in_bounds(asset_id) {
             return false;
         }
         if asset_id < 0 {
@@ -820,7 +852,7 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return;
         }
-        if asset_id >= HAKO_DATA_MAX_ASSET_NUM as HakoAssetIdType {
+        if !asset_in_bounds(asset_id) {
             return;
         }
         if self.meta().mode == HakoTimeModeType::Master {
@@ -845,7 +877,7 @@ impl HakoPduData {
         if self.pdu_meta_data.is_null() {
             return 0;
         }
-        if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+        if !channel_in_bounds(channel_id) {
             return 0;
         }
         self.meta().channel[channel_id as usize].size as usize
@@ -868,7 +900,7 @@ impl HakoPduData {
             return false;
         }
         unsafe {
-            if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+            if !channel_in_bounds(channel_id) {
                 return false;
             }
             let ch_size = self.meta_mut().channel[channel_id as usize].size as usize;
@@ -900,7 +932,7 @@ impl HakoPduData {
             return false;
         }
         unsafe {
-            if channel_id >= HAKO_PDU_CHANNEL_MAX as i32 {
+            if !channel_in_bounds(channel_id) {
                 return false;
             }
             let ch_size = self.meta_mut().channel[channel_id as usize].size as usize;
