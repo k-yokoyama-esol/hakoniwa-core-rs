@@ -29,6 +29,9 @@ use crate::types::hako_types::HakoAssetIdType;
 struct MasterDataPtr(*mut HakoMasterData);
 unsafe impl Send for MasterDataPtr {}
 
+/// Callback map shared between a `HakoInternalRpc` and its proxy thread.
+type AssetCallbackMap = Arc<Mutex<HashMap<HakoAssetEventType, fn()>>>;
+
 /// Return whether a `u32` master-data pid belongs to the current process.
 ///
 /// The pid fields in the shared master-data layout are `u32` (ABI), while
@@ -157,7 +160,7 @@ pub struct HakoInternalRpc {
     /// Map of HAKO_CONFIG asset event ids to their registered callbacks.
     /// Shared with the proxy thread (via `Arc`) so callbacks registered after
     /// `start()` are still visible to it.
-    map_: Arc<Mutex<HashMap<HakoAssetEventType, fn()>>>,
+    map_: AssetCallbackMap,
     /// Id of the owning asset.
     asset_id_: HakoAssetIdType,
     /// Raw pointer to the shared master data segment.
@@ -275,7 +278,7 @@ impl HakoInternalRpc {
     /// blocking `asset_down`.
     fn proxy_thread(
         data: MasterDataPtr,
-        map: Arc<Mutex<HashMap<HakoAssetEventType, fn()>>>,
+        map: AssetCallbackMap,
         asset_id: HakoAssetIdType,
         running: Arc<AtomicBool>,
     ) {

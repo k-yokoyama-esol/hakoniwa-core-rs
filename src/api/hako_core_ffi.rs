@@ -1768,4 +1768,54 @@ mod tests {
 
         hako_master_destroy();
     }
+
+    /// Every region / PDU / lock entry point must degrade to its documented
+    /// failure value when handed NULL handles or output pointers instead of
+    /// crashing — the C++ shims forward caller-owned pointers verbatim.
+    #[test]
+    fn null_handles_and_pointers_do_not_crash() {
+        let _serial = master_test_lock();
+        let _cfg = TestConfig::new();
+
+        // Region API on a NULL handle.
+        // SAFETY: NULL handle is part of the documented contract.
+        unsafe {
+            hako_shm_close(std::ptr::null_mut());
+            assert!(!hako_shm_create_memory(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0x4100,
+                64
+            ));
+            assert!(hako_shm_load_memory(std::ptr::null_mut(), std::ptr::null(), 0x4100, 64).is_null());
+            assert!(hako_shm_lock_memory(std::ptr::null_mut(), 0x4100).is_null());
+            hako_shm_unlock_memory(std::ptr::null_mut(), 0x4100);
+            assert!(!hako_shm_destroy_memory(std::ptr::null_mut(), 0x4100));
+            assert_eq!(hako_shm_get_semid(std::ptr::null_mut(), 0x4100), -1);
+            assert!(hako_shm_payload_ptr(std::ptr::null_mut(), 0x4100).is_null());
+
+            // PDU entry points with NULL payload buffers (master attached).
+            assert!(hako_master_create(std::ptr::null()));
+            assert!(!hako_pdu_write(0, std::ptr::null(), 8));
+            assert!(!hako_pdu_read(0, 0, std::ptr::null_mut(), 8));
+            assert!(!hako_pdu_read_for_external(0, std::ptr::null_mut(), 8));
+            assert_eq!(hako_pdu_get_channel(std::ptr::null(), 0), -1);
+            assert_eq!(hako_master_get_asset_id_nolock(std::ptr::null()), -1);
+
+            // Lock API tolerates a NULL inspection out-pointer.
+            assert_eq!(hako_sem_flock_create(0x00FE), 0x00FE);
+            assert_eq!(
+                hako_sem_flock_master_lock(0x00FE, std::ptr::null_mut()),
+                HAKO_MASTER_LOCK_ACQUIRED
+            );
+            hako_sem_flock_inspect(0, false, std::ptr::null_mut());
+            assert_eq!(
+                hako_sem_flock_master_unlock(0x00FE, std::ptr::null_mut()),
+                HAKO_MASTER_LOCK_ACQUIRED
+            );
+            hako_sem_flock_destroy(0x00FE);
+        }
+
+        hako_master_destroy();
+    }
 }
