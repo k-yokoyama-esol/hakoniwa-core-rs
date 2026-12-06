@@ -1242,4 +1242,160 @@ mod tests {
         let _ = handle.destroy();
         let _ = std::fs::remove_file(&path);
     }
+
+    // ------------------------------------------------------------------
+    // C5: corrupt master-lock metadata inspection paths
+    //
+    // These drive `inspect_locked` through a real flock.bin (temp config),
+    // patching the on-disk metadata the way a mixed-version core or a torn
+    // write would, and assert the structured health/cause classification
+    // the C++ recovery tooling consumes.
+    // ------------------------------------------------------------------
+
+    /// Fresh temp config + freshly created flock. The returned id is a
+    /// non-master key so `create` skips the asset-semaphore reset.
+    fn flock_with_config() -> (
+        crate::test_support::TempCoreConfig,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        let serial = crate::test_support::config_serial_lock();
+        let (cfg, _dir) = crate::test_support::TempCoreConfig::new();
+        assert_eq!(create(0x00FD), 0x00FD);
+        (cfg, serial)
+    }
+
+    /// Patch the on-disk master-lock metadata through the cached flock handle.
+    ///
+    /// Bypasses `write_metadata` (which always recomputes a valid checksum):
+    /// with `recompute` false the crafted `checksum` field lands on disk
+    /// as-is, which is exactly how a torn write or foreign core would corrupt
+    /// the block.
+    fn patch_metadata(recompute: bool, mutate: impl FnOnce(&mut master_lock_metadata)) {
+        let mut guard = flock_guard();
+        let flock = guard.as_mut().expect("flock loaded");
+        flock.acquire().unwrap();
+        let mut metadata = master_lock_metadata {
+            magic: 0,
+            version: 0,
+            size: 0,
+            state: 0,
+            reserved: 0,
+            owner_pid: 0,
+            owner_start_token: 0,
+            generation: 0,
+            checksum: 0,
+        };
+        assert!(read_metadata(flock, &mut metadata));
+        mutate(&mut metadata);
+        if recompute {
+            metadata.checksum = metadata_checksum(&metadata);
+        }
+        let bytes: &[u8; 48] =
+            unsafe { std::mem::transmute::<&master_lock_metadata, &[u8; 48]>(&metadata) };
+        assert!(flock.write_bytes(MASTER_LOCK_METADATA_OFFSET as usize, bytes));
+        flock.release();
+    }
+
+    /// Stamp the master-lock counter (offset 0) to `value`.
+    fn patch_counter(value: i32) {
+        let mut guard = flock_guard();
+        let flock = guard.as_mut().expect("flock loaded");
+        flock.acquire().unwrap();
+        assert!(flock.write_bytes(0, &value.to_ne_bytes()));
+        flock.release();
+    }
+
+    #[test]
+    fn healthy_flock_inspects_ok() {
+        let (_cfg, _serial) = flock_with_config();
+        let inspection = inspect_master_lock(0, false);
+        assert_eq!(inspection.health, MasterLockHealth::Ok);
+        assert_eq!(inspection.state, MasterLockState::Unlocked);
+        assert_eq!(inspection.unknown_cause, MasterLockUnknownCause::None);
+    }
+
+    #[test]
+    fn corrupt_checksum_is_reported() {
+        let (_cfg, _serial) = flock_with_config();
+        patch_metadata(false, |md| md.checksum ^= 0xFFFF_FFFF_FFFF_FFFF);
+        let inspection = inspect_master_lock(0, false);
+        assert_eq!(inspection.health, MasterLockHealth::Unknown);
+        assert_eq!(inspection.unknown_cause, MasterLockUnknownCause::Corrupt);
+        assert!(inspection.reason.contains("checksum"), "{}", inspection.reason);
+    }
+
+    #[test]
+    fn foreign_magic_is_reported_as_format() {
+        let (_cfg, _serial) = flock_with_config();
+        patch_metadata(false, |md| md.magic = 0xDEAD_BEEF);
+        let inspection = inspect_master_lock(0, false);
+        assert_eq!(inspection.health, MasterLockHealth::Unknown);
+        assert_eq!(inspection.unknown_cause, MasterLockUnknownCause::Format);
+        assert!(inspection.reason.contains("magic"), "{}", inspection.reason);
+    }
+
+    #[test]
+    fn unsupported_version_is_reported() {
+        let (_cfg, _serial) = flock_with_config();
+        patch_metadata(true, |md| md.version = MASTER_LOCK_VERSION + 7);
+        let inspection = inspect_master_lock(0, false);
+        assert_eq!(inspection.health, MasterLockHealth::Unknown);
+        assert_eq!(
+            inspection.unknown_cause,
+            MasterLockUnknownCause::Unsupported
+        );
+        assert!(
+            inspection.reason.contains("version"),
+            "{}",
+            inspection.reason
+        );
+    }
+
+    #[test]
+    fn inconsistent_unlocked_metadata_is_corrupt() {
+        let (_cfg, _serial) = flock_with_config();
+        // Unlocked state must carry a zeroed owner; a leftover pid is corrupt.
+        patch_metadata(true, |md| md.owner_pid = 4242);
+        let inspection = inspect_master_lock(0, false);
+        assert_eq!(inspection.health, MasterLockHealth::Unknown);
+        assert_eq!(inspection.unknown_cause, MasterLockUnknownCause::Corrupt);
+        assert!(
+            inspection.reason.contains("inconsistent"),
+            "{}",
+            inspection.reason
+        );
+    }
+
+    #[test]
+    fn locked_by_dead_owner_reports_abort() {
+        let (_cfg, _serial) = flock_with_config();
+        // A pid far above any plausible pid_max: the kill(pid, 0) probe
+        // returns ESRCH, so the identity check classifies the owner as Dead.
+        let dead_pid: i64 = 0x0FFF_FFFF;
+        patch_metadata(true, |md| {
+            md.state = MasterLockState::Locked as u32;
+            md.owner_pid = dead_pid;
+            md.owner_start_token = 12345;
+            md.generation = 1;
+        });
+        // A locked master carries counter 0 (create stamped 1).
+        patch_counter(0);
+
+        let inspection = inspect_master_lock(0, false);
+        assert_eq!(inspection.health, MasterLockHealth::Abort);
+        assert_eq!(inspection.state, MasterLockState::Locked);
+        assert_eq!(inspection.owner_pid, dead_pid);
+        assert!(
+            inspection.reason.contains("no longer alive"),
+            "{}",
+            inspection.reason
+        );
+
+        // The locking path converts the Abort health into a structured
+        // HealthFailure outcome (the FFI maps it to the health-failure code).
+        let attempt = master_lock_core(0);
+        assert_eq!(attempt.outcome, MasterLockOutcome::HealthFailure);
+        let inspection = attempt.inspection.expect("health failure carries inspection");
+        assert_eq!(inspection.health, MasterLockHealth::Abort);
+    }
 }
