@@ -129,4 +129,7 @@ pub enum HakoSimulationAssetEventType {
     Count = 5,
 }
 
-pub const HAKO_FIXED_STRLEN_MAX: usize = 256;
+// Module-private copy: the canonical cross-module definition lives in
+// [`crate::config`]. Keeping this duplicate private avoids a conflicting
+// constant name in the cbindgen-generated header.
+const HAKO_FIXED_STRLEN_MAX: usize = 256;

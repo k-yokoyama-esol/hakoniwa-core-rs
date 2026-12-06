@@ -25,12 +25,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Signature of the C++ trampolines registered by `hako::init()`.
-type HookFn = extern "C" fn();
+pub type HookFn = extern "C" fn();
 
 /// Signature of the C++ asset-extension write trampolines registered by
 /// `hako::create_asset_controller()`. They take the real channel id.
-type WriteHookFn = extern "C" fn(i32);
-type BeforeWriteHookFn = extern "C" fn(i32) -> bool;
+pub type WriteHookFn = extern "C" fn(i32);
+pub type BeforeWriteHookFn = extern "C" fn(i32) -> bool;
 
 static ON_PDU_DATA_CREATE: AtomicUsize = AtomicUsize::new(0);
 static ON_PDU_DATA_RESET: AtomicUsize = AtomicUsize::new(0);
@@ -53,8 +53,16 @@ fn load_hook(slot: &AtomicUsize) -> Option<HookFn> {
 /// Called once from `hako::init()` in the conductor process. Passing `None`
 /// for a hook clears it. The pointers must remain valid for the process
 /// lifetime; the C++ side stores them in static trampolines, so they do.
+// The parameters are written as inline `Option<extern "C" fn ..>` types
+// rather than the `HookFn` aliases: cbindgen renders an inline function
+// pointer as a proper C function-pointer parameter, while a named alias
+// wrapped in `Option` becomes an opaque struct in the generated header.
+// The aliases above stay the internal storage/`transmute` contract.
 #[no_mangle]
-pub extern "C" fn hako_register_pdu_hooks(on_create: Option<HookFn>, on_reset: Option<HookFn>) {
+pub extern "C" fn hako_register_pdu_hooks(
+    on_create: Option<extern "C" fn()>,
+    on_reset: Option<extern "C" fn()>,
+) {
     let create_val = on_create.map_or(0, |f| f as usize);
     let reset_val = on_reset.map_or(0, |f| f as usize);
     ON_PDU_DATA_CREATE.store(create_val, Ordering::SeqCst);
@@ -71,8 +79,8 @@ pub extern "C" fn hako_register_pdu_hooks(on_create: Option<HookFn>, on_reset: O
 /// `write_pdu()` fires these trampolines at the same points.
 #[no_mangle]
 pub extern "C" fn hako_register_pdu_write_hooks(
-    on_before_write: Option<BeforeWriteHookFn>,
-    on_write: Option<WriteHookFn>,
+    on_before_write: Option<extern "C" fn(i32) -> bool>,
+    on_write: Option<extern "C" fn(i32)>,
 ) {
     let before_val = on_before_write.map_or(0, |f| f as usize);
     let write_val = on_write.map_or(0, |f| f as usize);
@@ -90,7 +98,7 @@ pub extern "C" fn hako_register_pdu_write_hooks(
 /// [`fire_on_pdu_data_load`] is called from the Rust `HakoPduData::load()` at
 /// the same point. Passing `None` clears the hook.
 #[no_mangle]
-pub extern "C" fn hako_register_pdu_load_hook(on_load: Option<HookFn>) {
+pub extern "C" fn hako_register_pdu_load_hook(on_load: Option<extern "C" fn()>) {
     let load_val = on_load.map_or(0, |f| f as usize);
     ON_PDU_DATA_LOAD.store(load_val, Ordering::SeqCst);
 }

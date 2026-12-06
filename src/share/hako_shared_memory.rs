@@ -19,10 +19,14 @@ use std::fs::OpenOptions;
 use crate::hako::utils::hako_share::r#impl::hako_sem_flock;
 
 /// Magic marker written into the mmap meta header (matches C++ `HAKO_SHM_MAGIC`).
-pub const HAKO_SHM_MAGIC: u32 = 0x48414B4F;
+///
+/// Module-private: the canonical cross-module names live in
+/// [`crate::hako::utils::hako_share::r#impl::hako_shared_memory_mmap`]; keeping
+/// this copy private also keeps the cbindgen header generation unambiguous.
+const HAKO_SHM_MAGIC: u32 = 0x48414B4F;
 
 /// Layout version written into the mmap meta header (matches C++ `HAKO_SHM_LAYOUT_VERSION`).
-pub const HAKO_SHM_LAYOUT_VERSION: u32 = 2;
+const HAKO_SHM_LAYOUT_VERSION: u32 = 2;
 
 /// Size of the mmap meta header in bytes.
 ///
@@ -398,7 +402,10 @@ mod tests {
         let path = mmap_segment_path(id).expect("segment path");
         {
             use std::io::{Seek, SeekFrom, Write};
-            let mut file = OpenOptions::new().write(true).open(&path).expect("open backing");
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open backing");
             // magic occupies bytes 0..4, version bytes 4..6.
             let (offset, bytes): (u64, &[u8]) = match patch {
                 "magic" => (0, &0xDEAD_BEEFu32.to_ne_bytes()),

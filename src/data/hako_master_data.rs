@@ -25,10 +25,10 @@ use std::cmp::min;
 /// `crate::config`.
 pub use crate::config::HAKO_DATA_MAX_ASSET_NUM;
 
-/// Shared-memory id 0 (master data), matching C++ `HAKO_SHARED_MEMORY_ID_0`.
-pub const HAKO_SHARED_MEMORY_ID_0: i32 = 255;
-/// Shared-memory id 1 (PDU data), matching C++ `HAKO_SHARED_MEMORY_ID_1`.
-pub const HAKO_SHARED_MEMORY_ID_1: i32 = 256;
+// Module-private copies: the canonical definitions live in [`crate::config`]
+// (imported below); shadowing them here as `pub` duplicated the ABI constant
+// names and made the cbindgen header generation ambiguous.
+const HAKO_SHARED_MEMORY_ID_0: i32 = 255;
 
 /// PDU metadata for shared memory.
 ///

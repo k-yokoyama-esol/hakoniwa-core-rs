@@ -53,7 +53,6 @@ use crate::hako::utils::hako_share::r#impl::hako_sem_flock::{
     self, MasterLockInspection, MasterLockOutcome,
 };
 use crate::share::hako_shared_memory::HakoSharedMemory;
-use crate::types::hako_types::HakoTimeType;
 
 /// Process-lifetime master-data slot (FFI analogue of C++ `master_data_ptr`).
 ///
@@ -288,8 +287,12 @@ pub extern "C" fn hako_master_get_shm_type() -> *const c_char {
 
 /// Set the asset heartbeat timeout (µs). Mirrors C++
 /// `master_data_ptr->set_asset_timeout_usec()`.
+///
+/// The parameter is the plain `int64_t` of the C ABI rather than the
+/// `HakoTimeType` alias so the cbindgen-generated header stays
+/// self-contained (`HakoTimeType` is just `i64`).
 #[no_mangle]
-pub extern "C" fn hako_master_set_asset_timeout_usec(timeout_usec: HakoTimeType) {
+pub extern "C" fn hako_master_set_asset_timeout_usec(timeout_usec: i64) {
     match ffi_catch(|| {
         let slot = lock_slot(&MASTER);
         if let Some(entry) = slot.as_ref() {
@@ -385,15 +388,19 @@ pub extern "C" fn hako_master_get_master_pid() -> u32 {
 /// Mutable pointer to the time configuration inside shared memory. Mirrors
 /// C++ `ref_time_nolock()` — the caller must hold the master lock. Returns
 /// NULL when the master data is not attached.
+///
+/// Returned as the opaque `void *` of the C ABI (the concrete pointee is
+/// `HakoTimeSetType`); the C++ side casts it to `HakoTimeSetType *` exactly
+/// like the hand-written header it replaces declared it.
 #[no_mangle]
-pub extern "C" fn hako_master_ref_time() -> *mut HakoTimeSetType {
+pub extern "C" fn hako_master_ref_time() -> *mut std::ffi::c_void {
     match ffi_catch(|| {
         let slot = lock_slot(&MASTER);
         match slot.as_ref() {
             Some(entry) => {
                 let data = entry.get_mut();
                 if data.is_attached() {
-                    data.ref_time_nolock() as *mut HakoTimeSetType
+                    data.ref_time_nolock() as *mut HakoTimeSetType as *mut std::ffi::c_void
                 } else {
                     std::ptr::null_mut()
                 }
@@ -1436,7 +1443,7 @@ mod tests {
         let pid = hako_master_get_master_pid();
         assert_eq!(pid, std::process::id());
 
-        let timep = hako_master_ref_time();
+        let timep = hako_master_ref_time() as *mut HakoTimeSetType;
         assert!(!timep.is_null());
         // SAFETY: the pointer targets the mapped time struct; single-threaded
         // under the test serialisation lock.
@@ -1582,7 +1589,7 @@ mod tests {
     }
 
     /// ABI guard for [`HakoMasterLockInspection`]: the C header
-    /// (`sources/core/include/hako_core.hpp`) mirrors this layout, so pin the
+    /// (cbindgen-generated `hako_core.h`) mirrors this layout, so pin the
     /// size and field offsets exactly. Keep in sync with the C `offsetof`
     /// check in the pro build.
     #[test]
@@ -1787,7 +1794,9 @@ mod tests {
                 0x4100,
                 64
             ));
-            assert!(hako_shm_load_memory(std::ptr::null_mut(), std::ptr::null(), 0x4100, 64).is_null());
+            assert!(
+                hako_shm_load_memory(std::ptr::null_mut(), std::ptr::null(), 0x4100, 64).is_null()
+            );
             assert!(hako_shm_lock_memory(std::ptr::null_mut(), 0x4100).is_null());
             hako_shm_unlock_memory(std::ptr::null_mut(), 0x4100);
             assert!(!hako_shm_destroy_memory(std::ptr::null_mut(), 0x4100));

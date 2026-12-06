@@ -56,4 +56,51 @@ fn main() {
         .to_string_lossy()
         .into_owned();
     println!("cargo:rustc-env=HAKO_CXXBRIDGE_INCLUDE_DIR={include_dir}");
+
+    generate_c_abi_header();
+}
+
+/// Emit the flat C ABI header (`hako_core.h`) for the C++ pro layer.
+///
+/// The pro layer (`hako` / `shakoc` / `conductor` / `hako-cmd`) used to keep a
+/// hand-written mirror of every `#[no_mangle] extern "C"` entry point. That
+/// mirror could (and did) drift from the Rust definitions, so the declaration
+/// header is now *generated from the crate itself* by cbindgen: the C++ side
+/// sees exactly the symbols the `.so` exports, with the same signatures.
+///
+/// The header lands in a profile-independent location
+/// (`<target>/hako-abi/include`) so the host CMake project can add it to the
+/// include path of every C++ consumer, mirroring the stable
+/// `target/cxxbridge` path used for the cxx headers.
+fn generate_c_abi_header() {
+    let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    // OUT_DIR = <target>/<profile>/build/<pkg>/<hash>/out -> <target>.
+    let target_dir = std::path::Path::new(&std::env::var("OUT_DIR").unwrap())
+        .ancestors()
+        .nth(5)
+        .expect("OUT_DIR is not under the cargo target directory")
+        .to_path_buf();
+    let abi_include_dir = target_dir.join("hako-abi").join("include");
+    std::fs::create_dir_all(&abi_include_dir).expect("cannot create hako-abi include dir");
+
+    let lib = cbindgen::Builder::new()
+        .with_crate(&manifest_dir)
+        .with_config(
+            cbindgen::Config::from_file(manifest_dir.join("cbindgen.toml")).expect(
+                "cbindgen.toml must exist next to Cargo.toml (it defines the pro-layer ABI header)",
+            ),
+        )
+        .generate()
+        .expect("unable to generate the C ABI header from the Rust sources");
+    lib.write_to_file(abi_include_dir.join("hako_core.h"));
+
+    // Regenerate whenever the FFI surface or the generator config changes.
+    println!("cargo:rerun-if-changed=src/api/hako_core_ffi.rs");
+    println!("cargo:rerun-if-changed=src/data/hako_pdu_hooks.rs");
+    println!("cargo:rerun-if-changed=cbindgen.toml");
+
+    // Mirror the cxx include-dir export so the host build system (and any
+    // `cargo`-only consumer) can locate the generated header.
+    let abi_include = abi_include_dir.to_string_lossy().into_owned();
+    println!("cargo:rustc-env=HAKO_ABI_INCLUDE_DIR={abi_include}");
 }

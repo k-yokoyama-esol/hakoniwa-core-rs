@@ -1,0 +1,81 @@
+# cbindgen configuration — generates the flat C ABI header
+# (`hako_core.h`) consumed by the C++ pro layer of hakoniwa-core-pro.
+#
+# The generated header replaces the hand-written `hako_core.hpp` mirror:
+# every `extern "C"` declaration is derived from the Rust definitions in
+# `src/api/hako_core_ffi.rs` / `src/data/hako_pdu_hooks.rs`, so the C++
+# side can never drift from the symbols the `.so` actually exports.
+# C++ output: cbindgen wraps the declarations in `extern "C" { ... }`
+# automatically (every consumer of this header is C++). The declarations
+# themselves stay plain C types — no templates cross the boundary.
+language = "C++"
+include_guard = "_HAKO_CORE_FFI_HPP_"
+tab_width = 4
+documentation = true
+documentation_style = "C99"
+
+header = """
+/*
+ * Flat C ABI of the Rust core (hakoniwa-core-rs / libhakoniwa_core.so).
+ *
+ * **GENERATED — do not edit.** Produced by cbindgen from
+ * hakoniwa-core-rs (`src/api/hako_core_ffi.rs`, `src/data/hako_pdu_hooks.rs`)
+ * during `cargo build` (see `build.rs`). The C++ pro layer
+ * (hako / shakoc / conductor / hako-cmd) reaches the core services —
+ * master data, shared-memory regions, the flock-based master lock, the
+ * bounded-wait scope, PDU access and the PDU hooks — *only* through these
+ * `extern "C"` entry points. There is no C++ ABI, no template, and no panic
+ * across this boundary: failures are returned as status codes / NULL and the
+ * C++ shim turns them into the project's exception contract
+ * (see docs/runtime-error-contract.md).
+ *
+ * Symbol ownership: every function here is defined by the Rust `.so`. The
+ * C++ side must NOT also define them.
+ */"""
+
+trailer = """
+/* Pin the flat C ABI against the Rust repr(C) HakoMasterLockInspection
+ * (hakoniwa-core-rs/tests/abi_layout.rs ::master_lock_inspection_layout).
+ * A field reorder on either side breaks the C<->Rust ABI silently. */
+#if defined(__cplusplus) && !defined(HAKO_CORE_GENERATED_NO_STATIC_ASSERT)
+static_assert(sizeof(hako_master_lock_inspection) == 304,
+    "master lock inspection size is part of the FFI ABI");
+#endif"""
+
+[parse]
+parse_deps = false
+
+[export]
+# Legacy C names kept for the pro-layer call sites (hako_shm_handle is
+# referenced by hako_shared_memory_mmap.hpp, hako_master_lock_inspection by
+# the flock/shm shims).
+rename = { HakoShmHandle = "hako_shm_handle", HakoMasterLockInspection = "hako_master_lock_inspection" }
+# Types and constants that the C++ pro layer already owns elsewhere
+# (data/hako_base_data.hpp, utils/hako_share/hako_shared_memory.hpp, ...).
+# Re-emitting them here would collide with those headers; the FFI surface
+# does not need them (times cross as int64_t, the segment handle as void*).
+exclude = [
+    "HakoTimeType",
+    "HakoTimeSetType",
+    "HakoSimulationStateType",
+    "HAKO_FIXED_STRLEN_MAX",
+    "HAKO_ASSET_TIMEOUT_USEC",
+    "HAKO_SHARED_MEMORY_BASE_ID",
+    "HAKO_SHARED_MEMORY_ID_0",
+    "HAKO_SHARED_MEMORY_ID_1",
+    "HAKO_SHARED_MEMORY_ID_2",
+    "HAKO_LOGGER_ENTRYSIZE",
+    "HAKO_LOGGER_MAXSIZE",
+    "HAKO_LOGGER_LOGNUM",
+    "HAKO_LOGGER_ROTNUM",
+    "HAKO_CONFIG_MAX_SEM",
+    "HAKO_PDU_DATA_MAX_CHANNELS",
+    "HAKO_SHM_MAGIC",
+    "HAKO_SHM_LAYOUT_VERSION",
+    "SHARED_MEMORY_META_HEADER_SIZE",
+    "SHARED_MEMORY_PAYLOAD_OFFSET",
+]
+
+[enum]
+# Emit `pub const` outcome codes as a plain C enum (matches the previous header).
+enum_class = false

@@ -167,8 +167,9 @@ fn master_lock_metadata_layout() {
 #[test]
 fn master_lock_inspection_layout() {
     // Flat C ABI struct exchanged with `hako_master_lock_inspection` in
-    // `sources/core/include/hako_core.hpp` (field order + types define the
-    // ABI): health i32@0, state i32@4, counter i32@8, owner_pid i64@16,
+    // `hako_core.h` (cbindgen-generated from this struct; field order +
+    // types define the ABI): health i32@0, state i32@4, counter i32@8,
+    // owner_pid i64@16,
     // owner_start_token u64@24, generation u64@32, unknown_cause i32@40,
     // reason char[256]@44, sizeof 304 (align 8).
     use hakoniwa_core::api::hako_core_ffi::HakoMasterLockInspection;
