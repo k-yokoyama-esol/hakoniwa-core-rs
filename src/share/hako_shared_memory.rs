@@ -380,4 +380,49 @@ mod tests {
         assert_eq!(HAKO_SHM_MAGIC, 0x48414B4F);
         assert_eq!(HAKO_SHM_LAYOUT_VERSION, 2);
     }
+
+    /// Corrupt the backing file's meta header (via the file, as an external
+    /// writer would) and confirm `load_memory` rejects it instead of mapping
+    /// a foreign segment as master data.
+    fn load_rejects_corrupt_header(patch: &str, expect: &str) {
+        let _serial = crate::test_support::config_serial_lock();
+        let (_cfg, _dir) = crate::test_support::TempCoreConfig::new();
+        let id = unique_id() + 7;
+        let size = 1024usize;
+
+        let mut shmem = HakoSharedMemory::new();
+        shmem.create_memory(id, size).expect("create_memory");
+        shmem.destroy_memory(id).expect("destroy_memory");
+
+        // Externally corrupt one header field through the backing file.
+        let path = mmap_segment_path(id).expect("segment path");
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = OpenOptions::new().write(true).open(&path).expect("open backing");
+            // magic occupies bytes 0..4, version bytes 4..6.
+            let (offset, bytes): (u64, &[u8]) = match patch {
+                "magic" => (0, &0xDEAD_BEEFu32.to_ne_bytes()),
+                "version" => (4, &9u16.to_ne_bytes()),
+                _ => unreachable!(),
+            };
+            file.seek(SeekFrom::Start(offset)).expect("seek header");
+            file.write_all(bytes).expect("patch header");
+            file.sync_all().expect("sync");
+        }
+
+        let err = shmem
+            .load_memory(id, size)
+            .expect_err("corrupt header must be rejected");
+        assert!(err.to_string().contains(expect), "got: {err}");
+    }
+
+    #[test]
+    fn corrupt_magic_is_rejected() {
+        load_rejects_corrupt_header("magic", "magic mismatch");
+    }
+
+    #[test]
+    fn corrupt_version_is_rejected() {
+        load_rejects_corrupt_header("version", "version mismatch");
+    }
 }

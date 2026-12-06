@@ -269,6 +269,9 @@ impl HakoPduData {
     ///
     /// Rust port of the C++ `create_channel()`.
     pub fn create_channel(&self, channel_id: HakoPduChannelIdType, size: usize) -> bool {
+        if self.pdu_meta_data.is_null() {
+            return false;
+        }
         if !channel_in_bounds(channel_id) {
             return false;
         }
@@ -295,6 +298,9 @@ impl HakoPduData {
         channel_id: HakoPduChannelIdType,
         size: usize,
     ) -> bool {
+        if self.pdu_meta_data.is_null() {
+            return false;
+        }
         if robo_name.len() > HAKO_FIXED_STRLEN_MAX {
             return false;
         }
@@ -1008,5 +1014,185 @@ impl HakoPduData {
             let _ = *ptr::addr_of!(self.meta_mut().atomic_is_dirty[channel_id as usize]);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::hako_master_data::HakoPduMetaDataType;
+
+    /// A zeroed, heap-allocated PDU meta table.
+    ///
+    /// The meta struct is ~3 MB, so it is allocated directly (never through
+    /// `Box::new`, which would stage it on the 2 MiB test-thread stack). It
+    /// stands in for the master-data segment: `HakoPduData` only ever views
+    /// this pointer, so meta-level logic is fully testable without shm.
+    fn meta_box() -> Box<HakoPduMetaDataType> {
+        unsafe {
+            let layout = std::alloc::Layout::new::<HakoPduMetaDataType>();
+            // SAFETY: layout is for a plain-C struct whose all-zero bit
+            // pattern is valid; allocation failure aborts via `handle_alloc_error`.
+            let p = std::alloc::alloc_zeroed(layout) as *mut HakoPduMetaDataType;
+            if p.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(p)
+        }
+    }
+
+    /// A `HakoPduData` viewing a fresh zeroed meta table, plus the owning box
+    /// (kept alive; reclaimed on drop).
+    fn pdu_with_meta() -> (HakoPduData, Box<HakoPduMetaDataType>) {
+        let meta = meta_box();
+        let pdu = HakoPduData::new(Box::into_raw(meta));
+        // Re-take ownership so the box is dropped at the end of the test.
+        let meta = unsafe { Box::from_raw(pdu.pdu_meta_data) };
+        (pdu, meta)
+    }
+
+    #[test]
+    fn create_local_channel_resolves_and_sizes() {
+        let (mut pdu, _meta) = pdu_with_meta();
+        assert!(pdu.create_local_channel("robot-a", 7, 64));
+        // Idempotent: the existing mapping is found, not duplicated.
+        assert!(pdu.create_local_channel("robot-a", 7, 64));
+        assert_eq!(pdu.get_pdu_channel("robot-a", 7), 0);
+        assert!(pdu.is_exist_channel("robot-a", 7));
+        // Unknown logical id or name resolve to -1 (the value C++ returns).
+        assert_eq!(pdu.get_pdu_channel("robot-a", 8), -1);
+        assert_eq!(pdu.get_pdu_channel("robot-b", 7), -1);
+        // Channel 0 carries the requested payload size.
+        assert_eq!(pdu.pdu_size_nolock(0), 64);
+        // A second robot gets the next real index.
+        assert!(pdu.create_local_channel("robot-b", 1, 32));
+        assert_eq!(pdu.get_pdu_channel("robot-b", 1), 1);
+        assert_eq!(pdu.pdu_size_nolock(1), 32);
+    }
+
+    #[test]
+    fn out_of_bounds_ids_are_rejected_at_meta_level() {
+        let (pdu, _meta) = pdu_with_meta();
+        // Negative and oversized channel ids never index the table.
+        assert!(!pdu.create_channel(-1, 8));
+        assert!(!pdu.create_channel(HAKO_PDU_CHANNEL_MAX as i32, 8));
+        assert_eq!(pdu.pdu_size_nolock(-1), 0);
+        assert_eq!(pdu.pdu_size_nolock(HAKO_PDU_CHANNEL_MAX as i32), 0);
+        assert!(!pdu.is_pdu_dirty(0, -1));
+        assert!(!pdu.is_pdu_dirty(HAKO_DATA_MAX_ASSET_NUM as i32, 0));
+        assert!(!pdu.is_pdu_sync_mode(-1));
+        assert!(!pdu.read_pdu_spin_lock(0, -1));
+        assert!(!pdu.read_pdu_spin_unlock(0, -1));
+        // Out-of-range asset with an in-range channel is rejected too.
+        assert!(!pdu.read_pdu_spin_lock(HAKO_DATA_MAX_ASSET_NUM as i32, 0));
+    }
+
+    #[test]
+    fn dirty_flag_tracks_read_write_versions() {
+        let (pdu, _meta) = pdu_with_meta();
+        assert!(!pdu.is_pdu_dirty(0, 0));
+        // A write bumps the channel version: no asset has read it yet, so
+        // the channel is dirty for every asset.
+        shm_u32!(ptr::addr_of!(pdu.meta_mut().atomic_pdu_write_version[0]))
+            .store(1, Ordering::Release);
+        assert!(pdu.is_pdu_dirty(0, 0));
+        assert!(pdu.is_pdu_dirty(1, 0));
+        // Other channels are unaffected.
+        assert!(!pdu.is_pdu_dirty(0, 1));
+        // Once asset 0's read version catches up, only it sees the channel
+        // as clean; asset 1 still lags behind.
+        shm_u32!(ptr::addr_of!(
+            pdu.meta_mut().atomic_pdu_read_version[0][0]
+        ))
+        .store(1, Ordering::Release);
+        assert!(!pdu.is_pdu_dirty(0, 0));
+        assert!(pdu.is_pdu_dirty(1, 0));
+    }
+
+    #[test]
+    fn spin_lock_tracks_reader_busy_flags() {
+        let (pdu, _meta) = pdu_with_meta();
+        // Asset reader sets the per-asset flag only.
+        assert!(pdu.read_pdu_spin_lock(2, 3));
+        assert!(shm_bool!(ptr::addr_of!(
+            pdu.meta_mut().atomic_is_rbusy[2][3]
+        ))
+        .load(Ordering::Acquire));
+        assert!(!shm_bool!(ptr::addr_of!(
+            pdu.meta_mut().atomic_is_rbusy_for_external[3]
+        ))
+        .load(Ordering::Acquire));
+        assert!(pdu.read_pdu_spin_unlock(2, 3));
+        assert!(!shm_bool!(ptr::addr_of!(
+            pdu.meta_mut().atomic_is_rbusy[2][3]
+        ))
+        .load(Ordering::Acquire));
+
+        // Negative asset id selects the external-reader slot.
+        assert!(pdu.read_pdu_spin_lock(-1, 3));
+        assert!(shm_bool!(ptr::addr_of!(
+            pdu.meta_mut().atomic_is_rbusy_for_external[3]
+        ))
+        .load(Ordering::Acquire));
+        assert!(pdu.read_pdu_spin_unlock(-1, 3));
+        assert!(!shm_bool!(ptr::addr_of!(
+            pdu.meta_mut().atomic_is_rbusy_for_external[3]
+        ))
+        .load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn notify_write_pdu_done_switches_to_master_mode() {
+        let (pdu, _meta) = pdu_with_meta();
+        {
+            let meta = pdu.meta_mut();
+            meta.mode = HakoTimeModeType::Asset;
+            meta.asset_num = 2;
+        }
+        assert!(pdu.is_pdu_sync_mode(0));
+        pdu.notify_write_pdu_done(0);
+        // One of two assets acknowledged: still in per-asset sync mode.
+        assert!(pdu.meta_mut().asset_pdu_check_status[0]);
+        assert_eq!(pdu.meta().mode, HakoTimeModeType::Asset);
+        pdu.notify_write_pdu_done(1);
+        // All assets acknowledged: the run flips to master mode.
+        assert_eq!(pdu.meta().mode, HakoTimeModeType::Master);
+        assert!(pdu.is_simulation_mode());
+        // Out-of-range acknowledgements are ignored (no panic).
+        pdu.notify_write_pdu_done(-1);
+        pdu.notify_write_pdu_done(HAKO_DATA_MAX_ASSET_NUM as i32);
+    }
+
+    #[test]
+    fn nolock_paths_require_attached_payload() {
+        let (pdu, _meta) = pdu_with_meta();
+        let payload = [0u8; 8];
+        let mut out = [0u8; 8];
+        // `pdu_` is null (no payload region): nolock access must refuse.
+        assert!(pdu.pdu_.is_null());
+        assert!(!pdu.write_pdu_nolock(0, payload.as_ptr(), 8));
+        assert!(!pdu.read_pdu_nolock(0, out.as_mut_ptr(), 8));
+        // A null meta pointer degrades every entry point cleanly.
+        let empty = HakoPduData::new(std::ptr::null_mut());
+        assert!(!empty.create_channel(0, 8));
+        let mut empty_mut = HakoPduData::new(std::ptr::null_mut());
+        assert!(!empty_mut.create_local_channel("robot", 0, 8));
+        assert_eq!(empty.get_pdu_channel("robot", 0), -1);
+        assert!(!empty.is_pdu_dirty(0, 0));
+        assert!(!empty.read_pdu_spin_lock(0, 0));
+        assert_eq!(empty.pdu_size_nolock(0), 0);
+        assert!(!empty.is_pdu_created());
+        assert!(!empty.is_pdu_sync_mode(0));
+        assert!(!empty.is_simulation_mode());
+        empty.notify_write_pdu_done(0);
+        empty.notify_read_pdu_done(0);
+    }
+
+    #[test]
+    fn is_pdu_created_follows_asset_num() {
+        let (pdu, _meta) = pdu_with_meta();
+        assert!(!pdu.is_pdu_created());
+        pdu.meta_mut().asset_num = 1;
+        assert!(pdu.is_pdu_created());
     }
 }
