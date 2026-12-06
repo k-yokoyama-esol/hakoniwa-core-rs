@@ -1101,10 +1101,8 @@ mod tests {
         assert!(!pdu.is_pdu_dirty(0, 1));
         // Once asset 0's read version catches up, only it sees the channel
         // as clean; asset 1 still lags behind.
-        shm_u32!(ptr::addr_of!(
-            pdu.meta_mut().atomic_pdu_read_version[0][0]
-        ))
-        .store(1, Ordering::Release);
+        shm_u32!(ptr::addr_of!(pdu.meta_mut().atomic_pdu_read_version[0][0]))
+            .store(1, Ordering::Release);
         assert!(!pdu.is_pdu_dirty(0, 0));
         assert!(pdu.is_pdu_dirty(1, 0));
     }
@@ -1114,19 +1112,17 @@ mod tests {
         let (pdu, _meta) = pdu_with_meta();
         // Asset reader sets the per-asset flag only.
         assert!(pdu.read_pdu_spin_lock(2, 3));
-        assert!(shm_bool!(ptr::addr_of!(
-            pdu.meta_mut().atomic_is_rbusy[2][3]
-        ))
-        .load(Ordering::Acquire));
+        assert!(
+            shm_bool!(ptr::addr_of!(pdu.meta_mut().atomic_is_rbusy[2][3])).load(Ordering::Acquire)
+        );
         assert!(!shm_bool!(ptr::addr_of!(
             pdu.meta_mut().atomic_is_rbusy_for_external[3]
         ))
         .load(Ordering::Acquire));
         assert!(pdu.read_pdu_spin_unlock(2, 3));
-        assert!(!shm_bool!(ptr::addr_of!(
-            pdu.meta_mut().atomic_is_rbusy[2][3]
-        ))
-        .load(Ordering::Acquire));
+        assert!(
+            !shm_bool!(ptr::addr_of!(pdu.meta_mut().atomic_is_rbusy[2][3])).load(Ordering::Acquire)
+        );
 
         // Negative asset id selects the external-reader slot.
         assert!(pdu.read_pdu_spin_lock(-1, 3));
@@ -1281,8 +1277,9 @@ mod tests {
             0
         );
         // The writer-busy flag was released on the aborted path.
-        assert!(!shm_bool!(ptr::addr_of!(pdu.meta_mut().atomic_is_wbusy[0]))
-            .load(Ordering::Acquire));
+        assert!(
+            !shm_bool!(ptr::addr_of!(pdu.meta_mut().atomic_is_wbusy[0])).load(Ordering::Acquire)
+        );
         crate::data::hako_pdu_hooks::hako_register_pdu_write_hooks(None, None);
     }
 }

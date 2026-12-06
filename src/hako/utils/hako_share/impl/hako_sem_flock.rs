@@ -1321,7 +1321,11 @@ mod tests {
         let inspection = inspect_master_lock(0, false);
         assert_eq!(inspection.health, MasterLockHealth::Unknown);
         assert_eq!(inspection.unknown_cause, MasterLockUnknownCause::Corrupt);
-        assert!(inspection.reason.contains("checksum"), "{}", inspection.reason);
+        assert!(
+            inspection.reason.contains("checksum"),
+            "{}",
+            inspection.reason
+        );
     }
 
     #[test]
@@ -1395,7 +1399,9 @@ mod tests {
         // HealthFailure outcome (the FFI maps it to the health-failure code).
         let attempt = master_lock_core(0);
         assert_eq!(attempt.outcome, MasterLockOutcome::HealthFailure);
-        let inspection = attempt.inspection.expect("health failure carries inspection");
+        let inspection = attempt
+            .inspection
+            .expect("health failure carries inspection");
         assert_eq!(inspection.health, MasterLockHealth::Abort);
     }
 }
