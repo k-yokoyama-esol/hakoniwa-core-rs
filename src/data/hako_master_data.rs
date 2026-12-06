@@ -315,6 +315,14 @@ impl HakoMasterData {
         self.data().master_pid
     }
 
+    /// Test-only: overwrite the stamped master pid so a single-process test
+    /// can simulate a master owned by *another* process (the cross-process
+    /// rpc / asset-event paths key off this field).
+    #[cfg(test)]
+    pub fn set_master_pid_for_test(&mut self, pid: u32) {
+        self.data_mut().master_pid = pid;
+    }
+
     /// Semaphore id coordinating the master lock on segment 0.
     pub fn get_semid(&self) -> i32 {
         self.shmp.get_semid(HAKO_SHARED_MEMORY_ID_0)

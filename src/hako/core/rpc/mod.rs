@@ -308,3 +308,194 @@ impl HakoInternalRpc {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::hako_base_data::HakoAssetType;
+    use crate::test_support::{config_serial_lock, TempCoreConfig};
+    use crate::types::hako_types::AssetCallbackType;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Pid that cannot collide with a real pid on Linux (pid_max <= 2^22).
+    const FOREIGN_PID: u32 = 4_000_000_000;
+
+    static FIRED: AtomicUsize = AtomicUsize::new(0);
+    fn count_cb() {
+        FIRED.fetch_add(1, Ordering::SeqCst);
+    }
+    fn noop_cb() {}
+
+    /// Move the rpc controller (raw master pointer inside) to a helper
+    /// thread so `stop()` can be asserted deadlock-free with a bounded wait.
+    /// The master segment outlives the thread: the test joins before destroy.
+    struct SendRpc(HakoInternalRpc);
+    // SAFETY: the test keeps the master segment alive until the thread that
+    // owns this value has finished (bounded channel join before destroy).
+    unsafe impl Send for SendRpc {}
+    impl SendRpc {
+        // Method on the wrapper so the closure captures the whole `SendRpc`
+        // (disjoint field capture would otherwise grab the non-Send field).
+        fn stop(self) {
+            let mut inner = self.0;
+            inner.stop();
+        }
+    }
+
+    /// Bounded `stop()`: fails the test instead of hanging the suite if the
+    /// proxy thread does not terminate (A5 regression).
+    fn stop_bounded(rpc: HakoInternalRpc) {
+        let (tx, rx) = mpsc::channel();
+        let send = SendRpc(rpc);
+        std::thread::spawn(move || {
+            send.stop();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("stop() deadlocked: proxy thread did not terminate");
+    }
+
+    /// Fresh mmap master with `master_pid` forged to another process and one
+    /// registered asset whose event slot claims the foreign pid.
+    fn foreign_master_with_asset(name: &str) -> (TempCoreConfig, HakoMasterData, HakoAssetIdType) {
+        let (cfg, _dir) = TempCoreConfig::new();
+        let mut master = HakoMasterData::new();
+        master.init("mmap").expect("init master");
+        master.set_master_pid_for_test(FOREIGN_PID);
+        let cb = AssetCallbackType {
+            start: count_cb,
+            stop: noop_cb,
+            reset: noop_cb,
+        };
+        let id = master.alloc_asset(name, HakoAssetType::Inside, Some(&cb));
+        assert!(id >= 0, "alloc_asset failed");
+        {
+            let ev = master.mut_get_asset_event_nolock(id).expect("event slot");
+            ev.pid = FOREIGN_PID;
+        }
+        (cfg, master, id)
+    }
+
+    #[test]
+    fn stop_joins_proxy_thread_without_events() {
+        let _serial = config_serial_lock();
+        let (_cfg, master, id) = foreign_master_with_asset("rpc-stop");
+        let semid = master.get_semid();
+
+        // Permit for register_callback's asset_down (fresh flock counters are 0).
+        hako_sem_flock::asset_up(semid, id);
+        let mut rpc = HakoInternalRpc::new(id, master.as_ptr());
+        rpc.register_callback(HakoAssetEventType::Start, noop_cb);
+        rpc.start();
+
+        // No event was ever posted: the proxy sits blocked in asset_down.
+        // stop() must clear the flag, post the semaphore, and join.
+        stop_bounded(rpc);
+        drop(master);
+    }
+
+    #[test]
+    fn proxy_delivers_cross_process_start_event() {
+        let _serial = config_serial_lock();
+        let (_cfg, master, id) = foreign_master_with_asset("rpc-deliver");
+        let semid = master.get_semid();
+
+        hako_sem_flock::asset_up(semid, id);
+        let mut rpc = HakoInternalRpc::new(id, master.as_ptr());
+        rpc.register_callback(HakoAssetEventType::Start, count_cb);
+        rpc.start();
+
+        let before = FIRED.load(Ordering::SeqCst);
+        // Conductor side: stamp Start and wake the asset (cross-process pid
+        // makes notify post the semaphore instead of calling the callback).
+        notify(master.as_ptr(), id, HakoAssetEventType::Start);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while FIRED.load(Ordering::SeqCst) == before && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            FIRED.load(Ordering::SeqCst) > before,
+            "proxy thread did not deliver the Start event"
+        );
+
+        stop_bounded(rpc);
+        drop(master);
+    }
+
+    #[test]
+    fn callback_registered_after_start_is_visible_to_proxy() {
+        let _serial = config_serial_lock();
+        let (_cfg, master, id) = foreign_master_with_asset("rpc-late");
+        let semid = master.get_semid();
+
+        // Start the proxy with an empty map, then register late: the shared
+        // Arc<Mutex<HashMap>> must expose the callback to the running thread.
+        let mut rpc = HakoInternalRpc::new(id, master.as_ptr());
+        rpc.start();
+
+        hako_sem_flock::asset_up(semid, id); // permit for asset_down in register
+        rpc.register_callback(HakoAssetEventType::Start, count_cb);
+
+        let before = FIRED.load(Ordering::SeqCst);
+        notify(master.as_ptr(), id, HakoAssetEventType::Start);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while FIRED.load(Ordering::SeqCst) == before && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            FIRED.load(Ordering::SeqCst) > before,
+            "callback registered after start() was not seen by the proxy"
+        );
+
+        stop_bounded(rpc);
+        drop(master);
+    }
+
+    #[test]
+    fn notify_missing_asset_slot_is_dropped_not_panicked() {
+        let _serial = config_serial_lock();
+        let (_cfg, _dir) = TempCoreConfig::new();
+        let mut master = HakoMasterData::new();
+        master.init("mmap").expect("init master");
+
+        let before = FIRED.load(Ordering::SeqCst);
+        // Unregistered asset id: the event slot lookup fails; notify must
+        // log and return (A6 regression), never panic across the cxx boundary.
+        notify(master.as_ptr(), 3, HakoAssetEventType::Start);
+        assert_eq!(FIRED.load(Ordering::SeqCst), before);
+
+        master.destroy();
+    }
+
+    #[test]
+    fn notify_same_process_invokes_callback_directly() {
+        let _serial = config_serial_lock();
+        let (_cfg, _dir) = TempCoreConfig::new();
+        let mut master = HakoMasterData::new();
+        master.init("mmap").expect("init master");
+        let cb = AssetCallbackType {
+            start: count_cb,
+            stop: noop_cb,
+            reset: noop_cb,
+        };
+        let id = master.alloc_asset("rpc-local", HakoAssetType::Inside, Some(&cb));
+        assert!(id >= 0);
+
+        // Master pid stays this process: notify calls the callback inline.
+        let before = FIRED.load(Ordering::SeqCst);
+        notify(master.as_ptr(), id, HakoAssetEventType::Start);
+        assert_eq!(FIRED.load(Ordering::SeqCst), before + 1);
+
+        // In-process rpc has no proxy thread; start/stop only manage the map.
+        let mut rpc = HakoInternalRpc::new(id, master.as_ptr());
+        rpc.register_callback(HakoAssetEventType::Start, count_cb);
+        rpc.start();
+        rpc.stop();
+
+        master.destroy();
+    }
+}
