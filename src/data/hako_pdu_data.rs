@@ -1195,4 +1195,94 @@ mod tests {
         pdu.meta_mut().asset_num = 1;
         assert!(pdu.is_pdu_created());
     }
+
+    /// The PDU write hooks are process-global statics; serialise the tests
+    /// that register them against the ones relying on them staying clear.
+    fn write_hook_lock() -> std::sync::MutexGuard<'static, ()> {
+        static HOOK_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Attach a heap payload buffer as the PDU region: channel 0 covers the
+    /// whole buffer, mirroring what `create()` lays out for one channel.
+    fn pdu_with_payload(bytes: usize) -> (HakoPduData, Box<HakoPduMetaDataType>, Vec<u8>) {
+        let (mut pdu, meta) = pdu_with_meta();
+        let payload = vec![0u8; bytes];
+        pdu.pdu_ = payload.as_ptr() as *mut u8;
+        pdu.meta_mut().channel[0].offset = 0;
+        pdu.meta_mut().channel[0].size = bytes as u64;
+        pdu.meta_mut().channel_num = 1;
+        (pdu, meta, payload)
+    }
+
+    /// C4: locking write -> dirty/version bookkeeping -> asset read clears
+    /// dirty -> external read follows, exercising the rbusy/wbusy handshake.
+    #[test]
+    fn locking_write_read_roundtrip() {
+        // The before-write hook must stay clear for the happy path.
+        let _hook_guard = write_hook_lock();
+        let (pdu, _meta, mut payload) = pdu_with_payload(8);
+        // The payload buffer must outlive every copy below.
+        let payload_mut: &mut [u8] = payload.as_mut_slice();
+
+        let msg = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert!(pdu.write_pdu(0, msg.as_ptr(), msg.len()));
+        assert_eq!(&payload_mut[..], &msg[..]);
+        assert!(pdu.is_pdu_dirty(0, 0));
+        assert_eq!(
+            shm_u32!(ptr::addr_of!(pdu.meta_mut().atomic_pdu_write_version[0]))
+                .load(Ordering::Acquire),
+            1
+        );
+        // Writing more than the channel size is refused without touching it.
+        let big = [0u8; 9];
+        assert!(!pdu.write_pdu(0, big.as_ptr(), big.len()));
+
+        // The asset read copies the payload and syncs its read version,
+        // clearing the dirty flag for that asset only.
+        let mut out = [0u8; 8];
+        assert!(pdu.read_pdu(0, 0, out.as_mut_ptr(), out.len()));
+        assert_eq!(out, msg);
+        assert!(!pdu.is_pdu_dirty(0, 0));
+        assert!(pdu.is_pdu_dirty(1, 0));
+
+        // The external reader path copies too and leaves the external rbusy
+        // flag cleared.
+        let mut out2 = [0u8; 8];
+        assert!(pdu.read_pdu_for_external(0, out2.as_mut_ptr(), out2.len()));
+        assert_eq!(out2, msg);
+        assert!(!shm_bool!(ptr::addr_of!(
+            pdu.meta_mut().atomic_is_rbusy_for_external[0]
+        ))
+        .load(Ordering::Acquire));
+        // Oversized external reads are refused.
+        assert!(!pdu.read_pdu_for_external(0, out2.as_mut_ptr(), 9));
+        // And oversized asset reads too.
+        assert!(!pdu.read_pdu(0, 0, out.as_mut_ptr(), 9));
+    }
+
+    /// C4: a registered before-write hook returning false applies backpressure
+    /// (recv-event flag still pending) — the payload and version stay untouched.
+    #[test]
+    fn before_write_hook_backpressure_blocks_write() {
+        let _hook_guard = write_hook_lock();
+        extern "C" fn deny(_channel: i32) -> bool {
+            false
+        }
+        crate::data::hako_pdu_hooks::hako_register_pdu_write_hooks(Some(deny), None);
+        let (pdu, _meta, payload) = pdu_with_payload(8);
+        let msg = [9u8; 8];
+        assert!(!pdu.write_pdu(0, msg.as_ptr(), msg.len()));
+        // Neither the payload nor the write version moved.
+        assert!(payload.iter().all(|&b| b == 0));
+        assert_eq!(
+            shm_u32!(ptr::addr_of!(pdu.meta_mut().atomic_pdu_write_version[0]))
+                .load(Ordering::Acquire),
+            0
+        );
+        // The writer-busy flag was released on the aborted path.
+        assert!(!shm_bool!(ptr::addr_of!(pdu.meta_mut().atomic_is_wbusy[0]))
+            .load(Ordering::Acquire));
+        crate::data::hako_pdu_hooks::hako_register_pdu_write_hooks(None, None);
+    }
 }
