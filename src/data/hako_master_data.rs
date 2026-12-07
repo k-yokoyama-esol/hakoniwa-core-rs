@@ -61,11 +61,13 @@ pub struct HakoPduMetaDataType {
 /// C++ layout: `int index; char data[HAKO_LOGGER_LOGNUM][HAKO_LOGGER_ENTRYSIZE];`
 /// where `HAKO_LOGGER_LOGNUM=4096` and `HAKO_LOGGER_ENTRYSIZE=256`.
 /// `sizeof` is 1_048_580 bytes (4096*256 + 4, aligned to 4).
+/// The element type is `c_char` so the generated ABI header emits `char`
+/// exactly like the C++ consumer (`vsnprintf` into `log.data[i]`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct HakoLogDataType {
     pub index: i32,
-    pub data: [[u8; HAKO_LOGGER_ENTRYSIZE]; HAKO_LOGGER_LOGNUM],
+    pub data: [[std::ffi::c_char; HAKO_LOGGER_ENTRYSIZE]; HAKO_LOGGER_LOGNUM],
 }
 
 /// Master data structure stored in shared memory
@@ -703,7 +705,9 @@ impl HakoMasterData {
         let master = self.shared_data_mut();
         let idx = master.log.index as usize;
         let dst = &mut master.log.data[idx][..len];
-        dst.copy_from_slice(&bytes[..len]);
+        for (d, &b) in dst.iter_mut().zip(bytes) {
+            *d = b as std::ffi::c_char;
+        }
         master.log.data[idx][len] = 0;
         master.log.index += 1;
     }
@@ -736,7 +740,10 @@ impl HakoMasterData {
                 .iter()
                 .position(|&b| b == 0)
                 .unwrap_or(HAKO_LOGGER_ENTRYSIZE);
-            let s = std::str::from_utf8(&entry[..len]).unwrap_or_default();
+            // SAFETY: c_char and u8 share size/alignment and every bit
+            // pattern is a valid u8 — a plain byte view of the char buffer.
+            let bytes = unsafe { std::slice::from_raw_parts(entry.as_ptr() as *const u8, len) };
+            let s = std::str::from_utf8(bytes).unwrap_or_default();
             println!("{s}");
         }
     }

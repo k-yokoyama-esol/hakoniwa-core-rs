@@ -19,7 +19,7 @@ use crate::types::hako_types::HakoFixedStringType;
 /// causing an error, matching the permissive read-mostly nature of the field.
 #[inline]
 pub fn hako_fixed2string(s: &HakoFixedStringType) -> String {
-    String::from_utf8_lossy(&s.data[..s.len as usize]).into_owned()
+    String::from_utf8_lossy(s.as_bytes()).into_owned()
 }
 
 /// Copy a Rust string into a [`HakoFixedStringType`].
@@ -47,7 +47,9 @@ pub fn hako_string2fixed(src: &str, dst: &mut HakoFixedStringType) -> Result<(),
     for b in dst.data.iter_mut() {
         *b = 0;
     }
-    dst.data[..n].copy_from_slice(src.as_bytes());
+    for (dst_b, src_b) in dst.data[..n].iter_mut().zip(src.as_bytes()) {
+        *dst_b = *src_b as std::ffi::c_char;
+    }
     dst.data[n] = 0; // NUL terminator at the first unused slot.
     dst.len = n as u32;
     Ok(())
@@ -89,11 +91,11 @@ mod tests {
         let mut dst = HakoFixedStringType::default();
         // Leave garbage in the buffer to prove it gets overwritten.
         for b in dst.data.iter_mut() {
-            *b = 0xFF;
+            *b = -1;
         }
         hako_string2fixed("abc", &mut dst).unwrap();
         assert_eq!(dst.len, 3);
-        assert_eq!(&dst.data[..3], b"abc");
+        assert_eq!(dst.as_bytes(), b"abc");
         // The byte right after the payload must be the NUL terminator.
         assert_eq!(dst.data[3], 0);
         // Trailing bytes beyond the payload must be zeroed, not leaked.

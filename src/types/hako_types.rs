@@ -12,11 +12,14 @@ pub type HakoPduChannelIdType = i32;
 ///
 /// The data buffer is `HAKO_FIXED_STRLEN_MAX + 1` bytes to match the C++
 /// `char data[HAKO_FIXED_STRLEN_MAX + 1]` member. `sizeof` must be 264.
+/// The element type is `c_char` (not `u8`) so the cbindgen-generated ABI
+/// header (`hako_abi_types.hpp`) emits `char data[257]` exactly like the C++
+/// shared-memory consumers expect (`std::string(name.data)` etc.).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct HakoFixedStringType {
     pub len: u32,
-    pub data: [u8; 257],
+    pub data: [std::ffi::c_char; 257],
 }
 
 impl Default for HakoFixedStringType {
@@ -35,22 +38,32 @@ impl HakoFixedStringType {
     /// implement `std::str::FromStr`; the name is a convenience constructor.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
-        let mut data = [0u8; 257];
+        let mut data = [0 as std::ffi::c_char; 257];
         let bytes = s.as_bytes();
         let len = bytes.len().min(HAKO_FIXED_STRLEN_MAX);
-        data[..len].copy_from_slice(&bytes[..len]);
+        for (dst, &src) in data[..len].iter_mut().zip(bytes[..len].iter()) {
+            *dst = src as std::ffi::c_char;
+        }
         Self {
             len: len as u32,
             data,
         }
     }
 
+    /// The stored bytes as a `u8` slice (`data` is a `c_char` buffer).
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        let len = (self.len as usize).min(self.data.len());
+        // SAFETY: `c_char` and `u8` have identical size/alignment, and every
+        // byte pattern is a valid `u8`. This is the standard char<->byte view.
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr() as *const u8, len) }
+    }
+
     pub fn as_str(&self) -> &str {
-        let len = self.len as usize;
-        if len == 0 {
+        if self.len == 0 {
             return "";
         }
-        std::str::from_utf8(&self.data[..len]).unwrap_or("")
+        std::str::from_utf8(self.as_bytes()).unwrap_or("")
     }
 }
 
@@ -105,7 +118,13 @@ pub enum HakoSimulationStateType {
 
 impl HakoSimulationStateType {
     /// All variants of the enum.
-    pub const VARIANTS: [HakoSimulationStateType; 8] = [
+    ///
+    /// `pub(crate)` + `cfg(test)` on purpose: only in-crate unit tests
+    /// iterate it, and a fully-public associated const would leak into the
+    /// cbindgen-generated `hako_abi_types.hpp` (cbindgen's export exclude
+    /// does not filter prefixed associated consts), which is not ABI.
+    #[cfg(test)]
+    pub(crate) const VARIANTS: [HakoSimulationStateType; 8] = [
         HakoSimulationStateType::Stopped,
         HakoSimulationStateType::Runnable,
         HakoSimulationStateType::Running,

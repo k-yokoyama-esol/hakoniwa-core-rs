@@ -103,4 +103,201 @@ fn generate_c_abi_header() {
     // `cargo`-only consumer) can locate the generated header.
     let abi_include = abi_include_dir.to_string_lossy().into_owned();
     println!("cargo:rustc-env=HAKO_ABI_INCLUDE_DIR={abi_include}");
+
+    generate_abi_data_headers(&abi_include_dir);
+}
+
+/// Emit a `#define` for a build limit with an `#ifndef` guard.
+///
+/// The CMake project passes the same limits as `-D` compile definitions to
+/// every C++ target, so a bare `#define` would clash with them; the guard
+/// lets the command-line value win, matching the previous hand-written
+/// `config/hako_config.hpp` behaviour.
+fn emit_limit_define(out: &mut String, name: &str, default: usize) {
+    let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
+    out.push_str(&format!(
+        "#ifndef {name}\n#define {name} {value}\n#endif /* {name} */\n\n"
+    ));
+}
+
+/// Generate the shared-memory ABI data headers from the Rust `repr(C)`
+/// definitions.
+///
+/// The C++ pro layer used to hand-mirror every shared-memory struct
+/// (`HakoMasterDataType`, `HakoAssetEntryType`, the shm meta header, the
+/// global typedefs/enums, and the numeric config constants). Those mirrors
+/// could (and did) drift from the Rust definitions that actually own the
+/// layout. These headers are the data-type counterpart of `hako_core.h`:
+/// cbindgen parses the individual Rust modules and the C++ side
+/// (`sources/core/include/**` wrappers) `#include`s the result, so the C++
+/// structs *are* the Rust structs.
+///
+/// Per-module generation uses `Builder::with_src` (single-file parse): types
+/// defined in another module are emitted as bare names, which is exactly
+/// what we want because each header lists its companion headers in the
+/// `includes` config (include-guarded, so the order is safe).
+#[allow(clippy::field_reassign_with_default)]
+fn generate_abi_data_headers(abi_include_dir: &std::path::Path) {
+    let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+
+    // ---- hako_abi_limits.h: build limits the C++ headers expand ----------
+    //
+    // cbindgen cannot evaluate `option_env!`, so the two overridable limits
+    // are emitted here (guarded, env-aware) rather than as C++ constants.
+    let mut limits = String::from(
+        "/*\n * Build limits shared by the C++ pro layer and the Rust core.\n *\n\
+         \x20* **GENERATED — do not edit.** Emitted by hakoniwa-core-rs `build.rs` from\n\
+         \x20* the same env vars (`HAKO_DATA_MAX_ASSET_NUM` / `HAKO_PDU_CHANNEL_MAX`)\n\
+         \x20* that CMake hands to cargo, so the C++ array dimensions always match the\n\
+         \x20* layout compiled into libhakoniwa_core.so. The `#ifndef` guards let the\n\
+         \x20* CMake `-D` compile definitions take precedence.\n */\n\n",
+    );
+    emit_limit_define(&mut limits, "HAKO_DATA_MAX_ASSET_NUM", 16);
+    emit_limit_define(&mut limits, "HAKO_PDU_CHANNEL_MAX", 8192);
+    write_if_changed(&abi_include_dir.join("hako_abi_limits.h"), &limits);
+
+    // Header emitted per module: (src file, header name, include guard,
+    // namespaces, exported items, companion includes).
+    #[allow(clippy::type_complexity)]
+    let modules: &[(&str, &str, &str, &[&str], &[&str], &[&str])] = &[
+        // Global primitive types + the two simulation enums (no namespace,
+        // mirrors the old C++ `types/hako_types.hpp`).
+        (
+            "src/types/hako_types.rs",
+            "hako_abi_types.hpp",
+            "_HAKO_ABI_TYPES_HPP_",
+            &[],
+            &[
+                "HakoTimeType",
+                "HakoAssetIdType",
+                "HakoPduChannelIdType",
+                "HakoFixedStringType",
+                "AssetCallbackType",
+                "HakoSimulationStateType",
+                "HakoSimulationAssetEventType",
+            ],
+            &[],
+        ),
+        // Base shared-memory records in `hako::data` (old `data/hako_base_data.hpp`).
+        (
+            "src/data/hako_base_data.rs",
+            "hako_abi_base_data.hpp",
+            "_HAKO_ABI_BASE_DATA_HPP_",
+            &["hako", "data"],
+            &[
+                "HakoTimeSetType",
+                "HakoAssetType",
+                "HakoAssetEntryType",
+                "HakoAssetEventType",
+                "HakoAssetEntryEventType",
+                "HakoPduChannelType",
+                "HakoPduChannelMapType",
+                "HakoTimeModeType",
+            ],
+            &["hako_abi_types.hpp"],
+        ),
+        // Master-data structs in `hako::data` (old `data/hako_master_data.hpp`
+        // typedefs). Needs the limit macros + the logger constants.
+        (
+            "src/data/hako_master_data.rs",
+            "hako_abi_master_data.hpp",
+            "_HAKO_ABI_MASTER_DATA_HPP_",
+            &["hako", "data"],
+            &[
+                "HakoPduMetaDataType",
+                "HakoLogDataType",
+                "HakoMasterDataType",
+            ],
+            &[
+                "hako_abi_limits.h",
+                "hako_abi_config.hpp",
+                "hako_abi_types.hpp",
+                "hako_abi_base_data.hpp",
+            ],
+        ),
+        // Numeric config constants (old `config/hako_config.hpp`, except the
+        // `#ifndef`-guarded limits above and the string paths, which
+        // cbindgen cannot emit and the C++ wrapper keeps by hand).
+        (
+            "src/config.rs",
+            "hako_abi_config.hpp",
+            "_HAKO_ABI_CONFIG_HPP_",
+            &[],
+            &[
+                "HAKO_FIXED_STRLEN_MAX",
+                "HAKO_ASSET_TIMEOUT_USEC",
+                "HAKO_SHARED_MEMORY_BASE_ID",
+                "HAKO_SHARED_MEMORY_ID_0",
+                "HAKO_SHARED_MEMORY_ID_1",
+                "HAKO_SHARED_MEMORY_ID_2",
+                "HAKO_LOGGER_ENTRYSIZE",
+                "HAKO_LOGGER_MAXSIZE",
+                "HAKO_LOGGER_LOGNUM",
+                "HAKO_LOGGER_ROTNUM",
+                "HAKO_CONFIG_MAX_SEM",
+            ],
+            &["hako_abi_limits.h"],
+        ),
+        // On-disk mmap meta header + magic/version in `hako::utils`
+        // (old `utils/hako_share/hako_shared_memory.hpp` typedef).
+        (
+            "src/hako/utils/hako_share/impl/hako_shared_memory_mmap.rs",
+            "hako_abi_shared_memory.hpp",
+            "_HAKO_ABI_SHARED_MEMORY_HPP_",
+            &["hako", "utils"],
+            &[
+                "SharedMemoryMetaDataType",
+                "HAKO_SHM_MAGIC",
+                "HAKO_SHM_LAYOUT_VERSION",
+            ],
+            &[],
+        ),
+    ];
+
+    for (src, header, guard, namespaces, items, includes) in modules {
+        let mut cfg = cbindgen::Config::default();
+        cfg.language = cbindgen::Language::Cxx;
+        cfg.include_guard = Some((*guard).to_string());
+        cfg.documentation = true;
+        cfg.documentation_style = cbindgen::DocumentationStyle::C99;
+        // Plain C enums with `EnumType_`-prefixed constants: the pro layer
+        // consumes them unqualified (`HakoAssetType_Unknown`), matching the
+        // old hand-written headers' naming scheme.
+        cfg.enumeration.prefix_with_name = true;
+        cfg.enumeration.enum_class = false;
+        if !namespaces.is_empty() {
+            cfg.namespaces = Some(namespaces.iter().map(|s| (*s).to_string()).collect());
+        }
+        cfg.export.include = items.iter().map(|s| (*s).to_string()).collect();
+        cfg.includes = includes.iter().map(|s| (*s).to_string()).collect();
+        cfg.header = Some(format!(
+            "/*\n * {header} — Hakoniwa shared-memory ABI data types.\n *\n\
+             \x20* **GENERATED — do not edit.** Produced by cbindgen from hakoniwa-core-rs\n\
+             \x20* (`{src}`) during `cargo build` (see `build.rs`). The Rust `repr(C)`\n\
+             \x20* definitions are the single source of truth for the shared-memory\n\
+             \x20* layout; the C++ pro layer includes this header instead of mirroring\n\
+             \x20* the structs by hand. Layout is pinned by tests/abi_layout.rs.\n */"
+        ));
+        let bindings = cbindgen::Builder::new()
+            .with_src(manifest_dir.join(src))
+            .with_config(cfg)
+            .generate()
+            .unwrap_or_else(|e| panic!("unable to generate {header} from {src}: {e:?}"));
+        bindings.write_to_file(abi_include_dir.join(header));
+
+        // Regenerate whenever the parsed module changes.
+        println!("cargo:rerun-if-changed={src}");
+    }
+    println!("cargo:rerun-if-changed=build.rs");
+}
+
+/// Write `content` to `path` only when it differs, so a no-op cargo build
+/// does not dirty the header mtimes (and trigger a full C++ rebuild).
+fn write_if_changed(path: &std::path::Path, content: &str) {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == content {
+            return;
+        }
+    }
+    std::fs::write(path, content).expect("cannot write generated header");
 }

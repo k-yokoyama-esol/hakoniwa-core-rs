@@ -113,33 +113,12 @@ fn acquire_pdu_init_lock() -> Option<HakoFlockObject> {
 pub use crate::config::HAKO_PDU_CHANNEL_MAX as _HAKO_PDU_CHANNEL_MAX;
 pub const HAKO_PDU_DATA_MAX_CHANNELS: usize = 64;
 
-/// PDU channel metadata
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct HakoPduChannelMetaType {
-    pub size: u32,
-    pub _padding: [u8; 4],
-}
-
-/// PDU data for a single channel
-#[repr(C)]
-#[derive(Debug, Clone)]
-pub struct HakoPduDataType {
-    pub channel_id: HakoPduChannelIdType,
-    pub robo_name: [u8; 256],
-    pub busy: bool,
-    pub data: [u8; 4096], // Variable size in practice
-}
-
-/// PDU channel entry with variable data
-#[repr(C)]
-#[derive(Debug, Clone)]
-pub struct HakoPduChannelType {
-    pub meta: HakoPduChannelMetaType,
-    pub channel_id: HakoPduChannelIdType,
-    pub robo_name: [u8; 256],
-    pub data: [u8; 4096],
-}
+// NOTE: the earlier `HakoPduChannelMetaType` / `HakoPduDataType` /
+// `HakoPduChannelType` structs here were legacy leftovers never constructed
+// or read (the live PDU state lives in `HakoPduData` over the shared-memory
+// image). They also collided with the canonical `hako::data::HakoPduChannelType`
+// (offset/size descriptor in `hako_base_data.rs`) that the generated ABI
+// header exports, so they are removed.
 
 /// Channel cache: `(robo_name, channel_id) -> logical channel index`.
 ///
@@ -253,12 +232,10 @@ impl HakoPduData {
             if entry.robo_name.len == 0 {
                 continue;
             }
-            // Bounds-checked slice of the fixed C-string buffer: also guards
+            // Bounds-checked view of the fixed C-string buffer: also guards
             // against a corrupt `len` larger than the array (shared memory is
-            // external input).
-            let Some(name) = entry.robo_name.data.get(..entry.robo_name.len as usize) else {
-                continue;
-            };
+            // external input) — `as_bytes()` clamps to the buffer size.
+            let name = entry.robo_name.as_bytes();
             let robo_name = String::from_utf8_lossy(name).to_string();
             guard.map.insert((robo_name, entry.logical_channel_id), i);
         }
@@ -357,7 +334,7 @@ impl HakoPduData {
             }
             // `.data` is a fixed C-string array member, so it can never
             // be null; only the byte comparison is meaningful.
-            if robo_name.as_bytes()[..len] != entry.robo_name.data[..len] {
+            if robo_name.as_bytes()[..len] != *entry.robo_name.as_bytes() {
                 continue;
             }
             let mut guard = self.channel_cache.lock().unwrap();
