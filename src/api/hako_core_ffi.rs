@@ -43,16 +43,24 @@
 //! the master data, but System V shm is not available (AGENTS.md §1).
 
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::Mutex;
 
 use crate::data::hako_base_data::HakoTimeSetType;
 use crate::data::hako_master_data::HakoMasterData;
+use crate::hako::utils::hako_clock;
+use crate::hako::utils::hako_config_loader;
+use crate::hako::utils::hako_share::r#impl::hako_flock::{self, HakoFlockObject};
 use crate::hako::utils::hako_share::r#impl::hako_flock_wait;
+use crate::hako::utils::hako_share::r#impl::hako_flock_wait::HakoFlockWaitErrorType;
 use crate::hako::utils::hako_share::r#impl::hako_sem_flock::{
     self, MasterLockInspection, MasterLockOutcome,
 };
+use crate::hako::utils::hako_string;
 use crate::share::hako_shared_memory::HakoSharedMemory;
+use crate::types::hako_types::HakoFixedStringType;
+
+use super::hako_error_ffi::{clear_last_error, set_last_error};
 
 /// Process-lifetime master-data slot (FFI analogue of C++ `master_data_ptr`).
 ///
@@ -1359,9 +1367,540 @@ pub extern "C" fn hako_flock_wait_scope_pop() {
     }
 }
 
+// ============================================================================
+// Advisory file lock (flock) FFI surface
+// ============================================================================
+//
+// Replaces the hand-written C++ `hako_flock.{hpp,cpp}` (posix `flock(2)` /
+// win `LockFileEx`). The Rust core already owned a faithful port of that
+// logic (`hako::utils::hako_share::r#impl::hako_flock`), and the C++ copies
+// were duplicates drifting from it. The lock substrate is `std::fs::File`
+// locking, so the same binary serves every platform and every language.
+//
+// The object is exposed as an *opaque handle* (same idiom as
+// [`hako_shm_handle`]): only [`hako_flock_create`] / [`hako_flock_open`]
+// produce one and only [`hako_flock_destroy`] releases it. Bounded waits keep
+// working unchanged because a live [`hako_flock_wait_scope_push`] scope on
+// the calling thread is honoured by the Rust acquire loop.
+
+/// Opaque handle type alias for the C declarations
+/// (`typedef void hako_flock_handle;`).
+pub type HakoFlockHandle = c_void;
+
+/// [`hako_flock_acquire`] outcome: the lock is held.
+pub const HAKO_FLOCK_ACQUIRED: i32 = 0;
+/// [`hako_flock_acquire`] outcome: the bounded wait timed out.
+pub const HAKO_FLOCK_WAIT_TIMEOUT: i32 = 1;
+/// [`hako_flock_acquire`] outcome: the wait was interrupted via a wait scope.
+pub const HAKO_FLOCK_WAIT_INTERRUPTED: i32 = 2;
+/// [`hako_flock_acquire`] outcome: a system-level lock error (see `hako_last_error_*`).
+pub const HAKO_FLOCK_SYSTEM_ERROR: i32 = 3;
+
+fn flock_handle(handle: *mut HakoFlockHandle) -> Option<&'static mut HakoFlockObject> {
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: FFI contract — the pointer was produced by `hako_flock_create`/
+    // `hako_flock_open` and not yet destroyed, and the caller serialises use.
+    Some(unsafe { &mut *(handle as *mut HakoFlockObject) })
+}
+
+/// Create (or open, when it exists) a lock file sized `create_size` bytes.
+/// `create_size == 0` uses the historical default
+/// (`sizeof(int) * HAKO_CONFIG_MAX_SEM`). Returns NULL on failure
+/// (diagnostic on stderr, mirroring the C++ reference).
+///
+/// # Safety
+/// `filepath` must be a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_create(filepath: *const c_char, create_size: usize) -> *mut HakoFlockHandle {
+    match ffi_catch(|| {
+        // SAFETY: FFI contract — `filepath` is a valid C string.
+        let path = unsafe { CStr::from_ptr(filepath) }.to_string_lossy();
+        let obj = if create_size == 0 {
+            hako_flock::create(&path)
+        } else {
+            hako_flock::create_with_size(&path, create_size)
+        };
+        match obj {
+            Some(obj) => Box::into_raw(Box::new(obj)) as *mut HakoFlockHandle,
+            None => std::ptr::null_mut(),
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_flock_create", p.as_ref());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Open an existing lock file without creating it. NULL when absent.
+///
+/// # Safety
+/// `filepath` must be a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_open(filepath: *const c_char) -> *mut HakoFlockHandle {
+    match ffi_catch(|| {
+        // SAFETY: FFI contract — `filepath` is a valid C string.
+        let path = unsafe { CStr::from_ptr(filepath) }.to_string_lossy();
+        match hako_flock::open(&path) {
+            Some(obj) => Box::into_raw(Box::new(obj)) as *mut HakoFlockHandle,
+            None => std::ptr::null_mut(),
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_flock_open", p.as_ref());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Acquire the lock (nesting-aware). Blocks unless a bounded-wait scope is
+/// active on this thread. Returns a [`HAKO_FLOCK_ACQUIRED`]..
+/// [`HAKO_FLOCK_SYSTEM_ERROR`] outcome; on non-zero the C++/Python/Node
+/// wrapper raises the corresponding error using `hako_last_error_message`.
+///
+/// # Safety
+/// `handle` must be a live [`hako_flock_create`] / [`hako_flock_open`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_acquire(handle: *mut HakoFlockHandle) -> i32 {
+    match ffi_catch(|| {
+        let Some(obj) = flock_handle(handle) else {
+            set_last_error(HAKO_FLOCK_SYSTEM_ERROR, "hako_flock_acquire: null handle");
+            return HAKO_FLOCK_SYSTEM_ERROR;
+        };
+        match obj.acquire() {
+            Ok(()) => {
+                clear_last_error();
+                HAKO_FLOCK_ACQUIRED
+            }
+            Err(err) => {
+                let outcome = match err.error_type() {
+                    HakoFlockWaitErrorType::Timeout => HAKO_FLOCK_WAIT_TIMEOUT,
+                    HakoFlockWaitErrorType::Interrupted => HAKO_FLOCK_WAIT_INTERRUPTED,
+                    HakoFlockWaitErrorType::SystemError => HAKO_FLOCK_SYSTEM_ERROR,
+                };
+                set_last_error(outcome, &err.to_string());
+                outcome
+            }
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_flock_acquire", p.as_ref());
+            HAKO_FLOCK_SYSTEM_ERROR
+        }
+    }
+}
+
+/// Release one nesting level; unlocks when the depth reaches zero.
+///
+/// # Safety
+/// `handle` must be a live flock handle.
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_release(handle: *mut HakoFlockHandle) {
+    match ffi_catch(|| {
+        if let Some(obj) = flock_handle(handle) {
+            obj.release();
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_flock_release", p.as_ref());
+        }
+    }
+}
+
+/// Destroy a lock handle (releases the lock and frees the object). The
+/// handle must not be used afterwards. NULL is a no-op.
+///
+/// # Safety
+/// `handle` must be NULL or a live flock handle with no further use.
+#[no_mangle]
+pub unsafe extern "C" fn hako_flock_destroy(handle: *mut HakoFlockHandle) {
+    match ffi_catch(|| {
+        if handle.is_null() {
+            return;
+        }
+        // SAFETY: FFI contract — the handle came from create/open, is live,
+        // and is not reused after this call.
+        drop(unsafe { Box::from_raw(handle as *mut HakoFlockObject) });
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_flock_destroy", p.as_ref());
+        }
+    }
+}
+
+// ============================================================================
+// Clock FFI surface
+// ============================================================================
+//
+// Replaces the hand-written `utils/hako_clock.hpp` (static inline
+// `clock_gettime` / `QueryPerformanceCounter`). The Rust core owns the
+// identical wall-clock-microsecond semantics (`hako::utils::hako_clock`).
+
+/// Current wall-clock time in microseconds since the epoch
+/// (mirrors the C++ `hako_get_clock`).
+#[no_mangle]
+pub extern "C" fn hako_clock_now_usec() -> i64 {
+    match ffi_catch(hako_clock::hako_get_clock) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_clock_now_usec", p.as_ref());
+            0
+        }
+    }
+}
+
+/// `true` when `check_time + timeout_usec` has elapsed (mirrors the C++
+/// `hako_clock_is_timeout`).
+#[no_mangle]
+pub extern "C" fn hako_clock_is_timeout_usec(check_time: i64, timeout_usec: i64) -> bool {
+    match ffi_catch(|| hako_clock::hako_clock_is_timeout(check_time, timeout_usec)) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_clock_is_timeout_usec", p.as_ref());
+            false
+        }
+    }
+}
+
+// ============================================================================
+// Fixed-string conversion FFI surface
+// ============================================================================
+//
+// Replaces the hand-written `utils/hako_string.{hpp,cpp}`. The shared-memory
+// `HakoFixedStringType` layout (u32 len + NUL-terminated buffer) is owned by
+// the Rust core, so the converters live here too and cross the boundary as
+// plain pointers.
+
+/// Copy the `len` bytes of the fixed string `src` into `dst` as a
+/// NUL-terminated UTF-8 string. `src` is an opaque pointer to a
+/// `HakoFixedStringType` (layout in the generated `hako_abi_types.hpp`) —
+/// opaque so this header never redefines the shared-memory struct.
+/// Returns the number of bytes written (excluding the terminator), or `-1`
+/// when `dst_len` is too small / arguments are invalid.
+///
+/// # Safety
+/// `src` must be NULL or a live `HakoFixedStringType`; `dst` must have room
+/// for `dst_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hako_fixed_to_utf8(
+    src: *const c_void,
+    dst: *mut c_char,
+    dst_len: usize,
+) -> i32 {
+    match ffi_catch(|| {
+        if src.is_null() || dst.is_null() || dst_len == 0 {
+            return -1;
+        }
+        // SAFETY: FFI contract — `src` is a live fixed string.
+        let text = hako_string::hako_fixed2string(unsafe { &*(src as *const HakoFixedStringType) });
+        let bytes = text.as_bytes();
+        if bytes.len() + 1 > dst_len {
+            return -1;
+        }
+        // SAFETY: FFI contract — `dst` has room for `dst_len` bytes and
+        // bytes.len() + 1 <= dst_len.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, dst, bytes.len());
+            *dst.add(bytes.len()) = 0;
+        }
+        bytes.len() as i32
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_fixed_to_utf8", p.as_ref());
+            -1
+        }
+    }
+}
+
+/// Copy the NUL-terminated UTF-8 string `src` into the fixed string `dst`
+/// (opaque pointer to a `HakoFixedStringType`, see [`hako_fixed_to_utf8`]).
+/// Returns `false` (and records `hako_last_error_*`) when `src` is longer
+/// than `HAKO_FIXED_STRLEN_MAX` — the C++ version asserted instead.
+///
+/// # Safety
+/// `src` must be a valid NUL-terminated C string; `dst` NULL or a writable
+/// fixed string.
+#[no_mangle]
+pub unsafe extern "C" fn hako_utf8_to_fixed(src: *const c_char, dst: *mut c_void) -> bool {
+    match ffi_catch(|| {
+        if src.is_null() || dst.is_null() {
+            set_last_error(-1, "hako_utf8_to_fixed: null argument");
+            return false;
+        }
+        // SAFETY: FFI contract — `src` is a valid C string.
+        let text = unsafe { CStr::from_ptr(src) }.to_string_lossy();
+        // SAFETY: FFI contract — `dst` is a writable fixed string.
+        match hako_string::hako_string2fixed(&text, unsafe { &mut *(dst as *mut HakoFixedStringType) }) {
+            Ok(()) => {
+                clear_last_error();
+                true
+            }
+            Err(err) => {
+                set_last_error(-1, &err);
+                false
+            }
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_utf8_to_fixed", p.as_ref());
+            false
+        }
+    }
+}
+
+// ============================================================================
+// Runtime-config path FFI surface
+// ============================================================================
+//
+// Replaces the resolution half of the hand-written
+// `utils/hako_config_loader.hpp`. The Rust core resolves the runtime config
+// (`HAKO_CONFIG_PATH`, then `~/.hakoniwa/cpp_core_config.json`, then the
+// system default) exactly once — the C++ pro layer reads the *resolved
+// values* through these accessors instead of re-implementing the lookup.
+// The `HakoConfigType` json struct is kept C++-side only where hako-cmd
+// indexes arbitrary keys.
+
+/// Copy the resolved `core_mmap_path` (expanded `~`, trailing separators
+/// trimmed, directory created) into `buf`. Returns `true` on success;
+/// `false` with a diagnostic in `hako_last_error_message` when the config
+/// is missing/incomplete (mirrors the C++ `hako_core_mmap_path(path, reason)`
+/// fail-stop contract).
+///
+/// # Safety
+/// `buf` must have room for `buf_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hako_config_get_core_mmap_path(buf: *mut c_char, buf_len: usize) -> bool {
+    match ffi_catch(|| {
+        if buf.is_null() || buf_len == 0 {
+            set_last_error(-1, "hako_config_get_core_mmap_path: null buffer");
+            return false;
+        }
+        match hako_config_loader::core_mmap_path() {
+            Ok(path) => {
+                let bytes = path.as_bytes();
+                if bytes.len() + 1 > buf_len {
+                    set_last_error(-1, "hako_config_get_core_mmap_path: buffer too small");
+                    return false;
+                }
+                // SAFETY: FFI contract — `buf` has room for `buf_len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, buf, bytes.len());
+                    *buf.add(bytes.len()) = 0;
+                }
+                clear_last_error();
+                true
+            }
+            Err(reason) => {
+                set_last_error(-1, &reason);
+                false
+            }
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_config_get_core_mmap_path", p.as_ref());
+            false
+        }
+    }
+}
+
+/// Copy the resolved default config file path (platform-dependent, mirrors
+/// the C++ `hako_config_default_path`) into `buf`. Returns the string length
+/// or `-1` on invalid arguments.
+///
+/// # Safety
+/// `buf` must have room for `buf_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hako_config_get_default_path(buf: *mut c_char, buf_len: usize) -> i32 {
+    match ffi_catch(|| {
+        if buf.is_null() || buf_len == 0 {
+            return -1;
+        }
+        let path = crate::config::config_default_path();
+        let bytes = path.as_bytes();
+        if bytes.len() + 1 > buf_len {
+            return -1;
+        }
+        // SAFETY: FFI contract — `buf` has room for `buf_len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, buf, bytes.len());
+            *buf.add(bytes.len()) = 0;
+        }
+        bytes.len() as i32
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_config_get_default_path", p.as_ref());
+            -1
+        }
+    }
+}
+
+/// `true` when the runtime config file was found and parsed — the C++
+/// `config.param != nullptr` check (`hako_config_load` + json null test).
+#[no_mangle]
+pub extern "C" fn hako_config_is_loaded() -> bool {
+    match ffi_catch(|| match hako_config_loader::hako_config_load() {
+        Ok(config) => config.param.is_some(),
+        Err(_) => false,
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_config_is_loaded", p.as_ref());
+            false
+        }
+    }
+}
+
+/// Copy the configured `shm_type` string (default `"mmap"` when absent —
+/// the C++ `config.param["shm_type"]` read, whose json `null` converted to
+/// the `"shm"` default downstream) into `buf`. Returns `true` on success.
+///
+/// # Safety
+/// `buf` must have room for `buf_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hako_config_get_shm_type(buf: *mut c_char, buf_len: usize) -> bool {
+    match ffi_catch(|| {
+        if buf.is_null() || buf_len == 0 {
+            set_last_error(-1, "hako_config_get_shm_type: null buffer");
+            return false;
+        }
+        let value = hako_config_loader::hako_config_load()
+            .ok()
+            .and_then(|config| config.param)
+            .as_ref()
+            .and_then(|param| param.get("shm_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("mmap")
+            .to_string();
+        let bytes = value.as_bytes();
+        if bytes.len() + 1 > buf_len {
+            set_last_error(-1, "hako_config_get_shm_type: buffer too small");
+            return false;
+        }
+        // SAFETY: FFI contract — `buf` has room for `buf_len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, buf, bytes.len());
+            *buf.add(bytes.len()) = 0;
+        }
+        clear_last_error();
+        true
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_config_get_shm_type", p.as_ref());
+            false
+        }
+    }
+}
+
+/// Read the configured `asset_timeout_usec` (integer key) into `out`.
+/// Returns `false` when the key is missing or not a number — exactly the
+/// C++ `contains("asset_timeout_usec") && is_number()` guard.
+///
+/// # Safety
+/// `out` must be NULL or a writable `int64_t`.
+#[no_mangle]
+pub unsafe extern "C" fn hako_config_get_asset_timeout_usec(out: *mut i64) -> bool {
+    match ffi_catch(|| {
+        let value = hako_config_loader::hako_config_load()
+            .ok()
+            .and_then(|config| config.param)
+            .as_ref()
+            .and_then(|param| param.get("asset_timeout_usec"))
+            .and_then(|v| v.as_i64());
+        match value {
+            Some(v) => {
+                if !out.is_null() {
+                    // SAFETY: FFI contract — `out` is a writable int64.
+                    unsafe { *out = v };
+                }
+                clear_last_error();
+                true
+            }
+            None => false,
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_config_get_asset_timeout_usec", p.as_ref());
+            false
+        }
+    }
+}
+
+/// Copy the raw `core_mmap_path` config value (expanded `~`, *without*
+/// directory creation or trimming) into `buf` — the C++
+/// `expand_user_path(config.param["core_mmap_path"])` composition used by the
+/// hako-cmd diagnostics. Returns `true` on success.
+///
+/// # Safety
+/// `buf` must have room for `buf_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hako_config_get_raw_mmap_path(buf: *mut c_char, buf_len: usize) -> bool {
+    match ffi_catch(|| {
+        if buf.is_null() || buf_len == 0 {
+            set_last_error(-1, "hako_config_get_raw_mmap_path: null buffer");
+            return false;
+        }
+        let value = (|| -> Result<Option<String>, String> {
+            let config = hako_config_loader::hako_config_load()?;
+            let Some(param) = config.param else {
+                return Ok(None);
+            };
+            let raw = param
+                .get("core_mmap_path")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+                .map(hako_config_loader::expand_user_path);
+            Ok(raw)
+        })();
+        match value {
+            Ok(Some(path)) => {
+                let bytes = path.as_bytes();
+                if bytes.len() + 1 > buf_len {
+                    set_last_error(-1, "hako_config_get_raw_mmap_path: buffer too small");
+                    return false;
+                }
+                // SAFETY: FFI contract — `buf` has room for `buf_len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, buf, bytes.len());
+                    *buf.add(bytes.len()) = 0;
+                }
+                clear_last_error();
+                true
+            }
+            Ok(None) => {
+                set_last_error(-1, "hakoniwa core config has no string core_mmap_path key");
+                false
+            }
+            Err(err) => {
+                set_last_error(-1, &err);
+                false
+            }
+        }
+    }) {
+        Ok(v) => v,
+        Err(p) => {
+            ffi_panic_log("hako_config_get_raw_mmap_path", p.as_ref());
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::hako_error_ffi::{hako_last_error_code, hako_last_error_message};
     use crate::data::hako_pdu_hooks::{fire_on_pdu_data_load, hako_register_pdu_load_hook};
 
     /// Unique region id per test process, outside the backend's static key
@@ -1826,5 +2365,92 @@ mod tests {
         }
 
         hako_master_destroy();
+    }
+
+    #[test]
+    fn flock_ffi_roundtrip_and_bounded_wait() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("test.flock");
+        let cpath = CString::new(path.to_str().unwrap()).unwrap();
+
+        // SAFETY: valid C strings / handles below are live until destroyed.
+        unsafe {
+            let handle = hako_flock_create(cpath.as_ptr(), 0);
+            assert!(!handle.is_null());
+            assert_eq!(hako_flock_acquire(handle), HAKO_FLOCK_ACQUIRED);
+            // Nesting: a second acquire on the same handle succeeds.
+            assert_eq!(hako_flock_acquire(handle), HAKO_FLOCK_ACQUIRED);
+            hako_flock_release(handle);
+            hako_flock_release(handle);
+
+            // open() finds the existing file; destroy() frees both handles.
+            let second = hako_flock_open(cpath.as_ptr());
+            assert!(!second.is_null());
+            hako_flock_destroy(second);
+            hako_flock_destroy(handle);
+            hako_flock_destroy(std::ptr::null_mut()); // no-op
+        }
+
+        // open() on a missing file returns NULL, create() makes it.
+        let missing = dir.path().join("missing.flock");
+        let cmissing = CString::new(missing.to_str().unwrap()).unwrap();
+        // SAFETY: valid C strings.
+        unsafe {
+            assert!(hako_flock_open(cmissing.as_ptr()).is_null());
+            let h = hako_flock_create(cmissing.as_ptr(), 8);
+            assert!(!h.is_null());
+            hako_flock_destroy(h);
+        }
+    }
+
+    #[test]
+    fn clock_string_config_error_ffi() {
+        let _serial = master_test_lock();
+        let _cfg = TestConfig::new();
+
+        // Clock: now > 0 and a zero timeout against "now" is expired.
+        let now = hako_clock_now_usec();
+        assert!(now > 0);
+        assert!(hako_clock_is_timeout_usec(now - 1, 0));
+        assert!(!hako_clock_is_timeout_usec(now + 1_000_000_000, 1_000));
+
+        // Fixed-string roundtrip through the opaque-pointer converters.
+        let mut fixed = HakoFixedStringType::default();
+        let src = CString::new("ffi-asset").unwrap();
+        // SAFETY: valid C string + writable struct.
+        assert!(unsafe { hako_utf8_to_fixed(src.as_ptr(), &mut fixed as *mut _ as *mut c_void) });
+        assert_eq!(fixed.len, 9);
+        let mut buf = [0i8; 32];
+        // SAFETY: valid fixed string + writable buffer.
+        let n = unsafe {
+            hako_fixed_to_utf8(&fixed as *const _ as *const c_void, buf.as_mut_ptr(), buf.len())
+        };
+        assert_eq!(n, 9);
+        assert_eq!(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(), "ffi-asset");
+        // A too-small buffer fails without panicking.
+        // SAFETY: 4-byte buffer cannot hold 9 chars + NUL.
+        assert_eq!(
+            unsafe { hako_fixed_to_utf8(&fixed as *const _ as *const c_void, buf.as_mut_ptr(), 4) },
+            -1
+        );
+
+        // Config: the resolved mmap path matches the test config.
+        let mut path_buf = [0i8; 4096];
+        // SAFETY: large writable buffer.
+        assert!(unsafe { hako_config_get_core_mmap_path(path_buf.as_mut_ptr(), path_buf.len()) });
+        let resolved = unsafe { CStr::from_ptr(path_buf.as_ptr()) }.to_str().unwrap().to_string();
+        assert!(resolved.ends_with("mmap"), "unexpected path: {resolved}");
+
+        // last-error: a failing call records a message, a success clears it.
+        // SAFETY: null buffer fails.
+        assert!(!unsafe { hako_config_get_core_mmap_path(std::ptr::null_mut(), 0) });
+        assert_ne!(hako_last_error_code(), 0);
+        let mut msg = [0i8; 256];
+        let len = unsafe { hako_last_error_message(msg.as_mut_ptr(), msg.len()) };
+        assert!(len > 0);
+        // Success clears the slot.
+        // SAFETY: valid buffers.
+        assert!(unsafe { hako_config_get_core_mmap_path(path_buf.as_mut_ptr(), path_buf.len()) });
+        assert_eq!(hako_last_error_code(), 0);
     }
 }

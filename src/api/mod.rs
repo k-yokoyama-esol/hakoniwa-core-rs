@@ -15,6 +15,9 @@ pub mod hako_bridge;
 /// Flat `extern "C"` surface (master data / shm regions / PDU load trigger)
 /// consumed by the C++ pro layer without the cxx bridge.
 pub mod hako_core_ffi;
+/// Thread-local last-error bridge (code + message) shared by every language
+/// binding: outcome codes cross the boundary, details are fetched here.
+pub mod hako_error_ffi;
 pub mod hako_extension;
 pub mod hako_master;
 pub mod hako_simevent;

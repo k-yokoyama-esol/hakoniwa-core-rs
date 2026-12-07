@@ -49,7 +49,7 @@ parse_deps = false
 # Legacy C names kept for the pro-layer call sites (hako_shm_handle is
 # referenced by hako_shared_memory_mmap.hpp, hako_master_lock_inspection by
 # the flock/shm shims).
-rename = { HakoShmHandle = "hako_shm_handle", HakoMasterLockInspection = "hako_master_lock_inspection" }
+rename = { HakoShmHandle = "hako_shm_handle", HakoFlockHandle = "hako_flock_handle", HakoMasterLockInspection = "hako_master_lock_inspection" }
 # Types and constants that the C++ pro layer already owns elsewhere
 # (data/hako_base_data.hpp, utils/hako_share/hako_shared_memory.hpp, ...).
 # Re-emitting them here would collide with those headers; the FFI surface
