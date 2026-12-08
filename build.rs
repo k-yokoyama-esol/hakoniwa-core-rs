@@ -285,7 +285,7 @@ static inline bool hako_clock_is_timeout(HakoTimeType check_time, HakoTimeType t
 #include \"hako_core.h\"
 #include \"hako_abi_config.hpp\"
 #include \"hako_abi_types.hpp\"
-#include \"utils/hako_assert.hpp\"
+#include \"data/hako_base_data.hpp\"
 
 #include <memory>
 #include <string>
