@@ -103,13 +103,13 @@ fn generate_c_abi_header() {
 /// over the flat C ABI.
 ///
 /// These are the *C++ face* of the core services that the Rust crate owns
-/// (file lock, clock, fixed-string, runtime-config paths). Each header is
+/// (file lock, bounded-wait scope, master lock, shared-memory regions,
+/// clock, fixed-string, runtime-config paths, controllers). Each header is
 /// header-only (inline / templates-free), maps outcome codes onto the pro
-/// layer's exception contract, and includes only the generated ABI headers
-/// plus `hako_flock_wait.hpp` (the hand-written exception/scope types the
-/// pro layer owns). Keeping them *generated* means the C++ API can never
-/// drift from the FFI signatures: change the Rust surface, rebuild, and the
-/// wrapper regenerates (or fails to compile the mismatch loudly).
+/// layer's exception contract, and includes only the other generated ABI
+/// headers. Keeping them *generated* means the C++ API can never drift from
+/// the FFI signatures: change the Rust surface, rebuild, and the wrapper
+/// regenerates (or fails to compile the mismatch loudly).
 ///
 /// Future languages follow the same recipe: a generator reads `hako_abi.h`
 /// plus `libhakoniwa_core.so` and emits its own idiomatic wrapper (Python
