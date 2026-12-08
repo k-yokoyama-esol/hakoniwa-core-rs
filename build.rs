@@ -1,34 +1,15 @@
-//! Build script for the cxx FFI bridge.
+//! Build script for the Hakoniwa core crate.
 //!
-//! cxx is a macro-only crate: the `#[cxx::bridge]` module generates a C++
-//! header (`bridge.h`) and a C++ translation unit (`bridge.cc`) plus a small
-//! shim that forwards Rust `extern "C"` symbols. That generated C++ must be
-//! compiled into the shared library `libhakoniwa_core.so`, and the header must
-//! be reachable from the C++ shakoc/conductor sources that `#include` it.
-//!
-//! `cxx_build::bridge()` returns a [`cxx_build::Builder`] whose output
-//! directories are:
-//!
-//! * header:   `target/<profile>/build/<crate>/*/out/cxxbridge/include/...`
-//! * sources:  `target/<profile>/build/<crate>/*/src/...`
-//!
-//! We compile the bridge directly into this crate's cdylib (the C++ glue only
-//! needs to live alongside the Rust symbols), and re-export the generated
-//! header path via the `HAKO_CXXBRIDGE_INCLUDE_DIR` env var so the host CMake
-//! project can point `target_include_directories` at it.
+//! The public FFI surface is a flat C ABI (`#[no_mangle] extern "C"` +
+//! `#[repr(C)]` + opaque handles). cbindgen renders that surface into
+//! declaration headers (`hako_core.h` for C++, `hako_abi.h` for every other
+//! language) plus header-only C++ adapter wrappers, all emitted under
+//! `target/hako-abi/include` and exported via `HAKO_ABI_INCLUDE_DIR`.
+//! There is no C++-ABI bridge (the former `cxx` integration was removed):
+//! foreign languages bind to the C headers and the `cdylib` only.
 
 fn main() {
-    // Emit the `extern "C"` shim functions from the bridge module. This
-    // registers the bridge's `#[cxx::bridge]` module and compiles the
-    // supporting C++ into the crate. The header path is exported through the
-    // CARGO_MANIFEST_DIR build script output env var.
-    cxx_build::bridge("src/api/hako_bridge.rs")
-        .file("bridge.cc")
-        .flag_if_supported("-std=c++17")
-        .compile("cxxbridge");
-
-    // Re-run only when the bridge module or its header changes.
-    println!("cargo:rerun-if-changed=src/api/hako_bridge.rs");
+    // Re-run whenever the build script itself changes.
     println!("cargo:rerun-if-changed=build.rs");
 
     // The build limits are read via `option_env!` in src/config.rs; without
@@ -48,15 +29,6 @@ fn main() {
     );
     println!("cargo:rustc-env=HAKO_LIMITS_FINGERPRINT={limits_fp}");
 
-    // Expose the generated C++ header include path to the host build system.
-    let out_dir = std::env::var("OUT_DIR").unwrap();
-    let include_dir = std::path::Path::new(&out_dir)
-        .join("cxxbridge")
-        .join("include")
-        .to_string_lossy()
-        .into_owned();
-    println!("cargo:rustc-env=HAKO_CXXBRIDGE_INCLUDE_DIR={include_dir}");
-
     generate_c_abi_header();
 }
 
@@ -70,8 +42,7 @@ fn main() {
 ///
 /// The header lands in a profile-independent location
 /// (`<target>/hako-abi/include`) so the host CMake project can add it to the
-/// include path of every C++ consumer, mirroring the stable
-/// `target/cxxbridge` path used for the cxx headers.
+/// include path of every C++ consumer.
 fn generate_c_abi_header() {
     let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     // OUT_DIR = <target>/<profile>/build/<pkg>/<hash>/out -> <target>.
@@ -105,12 +76,13 @@ fn generate_c_abi_header() {
 
     // Regenerate whenever the FFI surface or the generator config changes.
     println!("cargo:rerun-if-changed=src/api/hako_core_ffi.rs");
+    println!("cargo:rerun-if-changed=src/api/hako_controller_ffi.rs");
     println!("cargo:rerun-if-changed=src/api/hako_error_ffi.rs");
     println!("cargo:rerun-if-changed=src/data/hako_pdu_hooks.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
 
-    // Mirror the cxx include-dir export so the host build system (and any
-    // `cargo`-only consumer) can locate the generated header.
+    // Export the generated include dir so the host build system (and any
+    // `cargo`-only consumer) can locate the generated headers.
     let abi_include = abi_include_dir.to_string_lossy().into_owned();
     println!("cargo:rustc-env=HAKO_ABI_INCLUDE_DIR={abi_include}");
 
@@ -432,6 +404,382 @@ inline bool hako_config_asset_timeout_usec(int64_t &timeout_usec)
 #endif /* _HAKO_ABI_RUNTIME_CONFIG_HPP_ */
 ";
     write_if_changed(&abi_include_dir.join("hako_abi_runtime_config.hpp"), runtime_config);
+
+    let controllers = r#"/*
+ * hako_abi_controllers.hpp — header-only C++ adapters implementing the
+ * hako::IHako*Controller interfaces over the flat C ABI.
+ *
+ * **GENERATED — do not edit.** Emitted by hakoniwa-core-rs `build.rs` from
+ * the controller FFI surface (`src/api/hako_controller_ffi.rs`, declarations
+ * in `hako_core.h`). These replace the hand-written cxx-backed shims: every
+ * method forwards to `libhakoniwa_core.so` through plain `extern "C"` calls,
+ * so *no* extra .cpp file is compiled into any consumer (`hako`, `shakoc`,
+ * `conductor`, ...) and no `rust::` runtime types cross the boundary.
+ *
+ * The Rust controllers are process-lifetime singletons behind opaque
+ * handles; the handles are never freed here. A null handle (master segment
+ * unavailable) degrades to the documented failure values, mirroring the
+ * previous shim exactly.
+ */
+#ifndef _HAKO_ABI_CONTROLLERS_HPP_
+#define _HAKO_ABI_CONTROLLERS_HPP_
+
+/* Generated by cbindgen from the Rust core (hakoniwa-core-rs/build.rs). */
+#include "hako_abi_config.hpp"
+#include "hako_asset.hpp"
+#include "hako_core.h"
+#include "hako_log.hpp"
+#include "hako_master.hpp"
+#include "hako_simevent.hpp"
+
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+/* The pro layer owns the PDU load trigger (fires the C++ extension hook);
+ * forward-declared to avoid pulling the whole pro header into the adapter. */
+namespace hako::data::pro {
+void trigger_pdu_data_load();
+}
+
+namespace hako {
+
+/*
+ * IHakoMasterController over the flat C ABI.
+ */
+class HakoMasterController : public IHakoMasterController {
+public:
+    HakoMasterController() : master_(hako_master_controller())
+    {
+        if (master_ == nullptr) {
+            std::cerr << "ERROR: Rust hako_master_controller() returned null"
+                      << std::endl;
+        }
+    }
+    ~HakoMasterController() override = default;
+
+    bool execute() override
+    {
+        if (master_ == nullptr) return false;
+        return hako_ctl_master_execute(master_);
+    }
+    void set_config_simtime(HakoTimeType max_delay_time_usec,
+                            HakoTimeType delta_time_usec) override
+    {
+        if (master_ == nullptr) return;
+        hako_ctl_master_set_config_simtime(master_,
+            static_cast<int64_t>(max_delay_time_usec),
+            static_cast<int64_t>(delta_time_usec));
+    }
+    HakoTimeType get_max_deltay_time_usec() override
+    {
+        if (master_ == nullptr) return 0;
+        return static_cast<HakoTimeType>(hako_ctl_master_get_max_deltay_time_usec(master_));
+    }
+    HakoTimeType get_delta_time_usec() override
+    {
+        if (master_ == nullptr) return 0;
+        return static_cast<HakoTimeType>(hako_ctl_master_get_delta_time_usec(master_));
+    }
+
+private:
+    /* Opaque handle to the Rust process-lifetime singleton. Never freed. */
+    hako_master_handle *master_;
+};
+
+/*
+ * IHakoSimulationEventController over the flat C ABI.
+ */
+class HakoSimeventController : public IHakoSimulationEventController {
+public:
+    HakoSimeventController() : simevent_(hako_simevent_controller())
+    {
+        if (simevent_ == nullptr) {
+            std::cerr << "ERROR: Rust hako_simevent_controller() returned null"
+                      << std::endl;
+        }
+    }
+    ~HakoSimeventController() override = default;
+
+    HakoSimulationStateType state() override
+    {
+        if (simevent_ == nullptr) {
+            return HakoSimulationStateType_Stopped;
+        }
+        return static_cast<HakoSimulationStateType>(hako_ctl_simevent_state(simevent_));
+    }
+    bool start() override
+    {
+        if (simevent_ == nullptr) return false;
+        return hako_ctl_simevent_start(simevent_);
+    }
+    bool stop() override
+    {
+        if (simevent_ == nullptr) return false;
+        return hako_ctl_simevent_stop(simevent_);
+    }
+    bool reset() override
+    {
+        if (simevent_ == nullptr) return false;
+        return hako_ctl_simevent_reset(simevent_);
+    }
+    bool assets(std::vector<std::shared_ptr<std::string>> & asset_list) override
+    {
+        if (simevent_ == nullptr) return false;
+        /* The flat ABI crosses no Vec: count + per-index copy instead. */
+        const int32_t count = hako_ctl_simevent_asset_count(simevent_);
+        char name[HAKO_FIXED_STRLEN_MAX + 1];
+        for (int32_t i = 0; i < count; i++) {
+            if (!hako_ctl_simevent_asset_name_at(simevent_, i, name, sizeof(name))) {
+                continue;
+            }
+            asset_list.push_back(std::make_shared<std::string>(name));
+        }
+        return true;
+    }
+    HakoPduChannelIdType get_pdu_channel(
+        const std::string& asset_name, HakoPduChannelIdType channel_id) override
+    {
+        if (simevent_ == nullptr) return -1;
+        return hako_ctl_simevent_get_pdu_channel(
+            simevent_, asset_name.c_str(), channel_id);
+    }
+    bool write_pdu(
+        HakoPduChannelIdType channel_id, const char *pdu_data, size_t len) override
+    {
+        if (simevent_ == nullptr) return false;
+        return hako_ctl_simevent_write_pdu(simevent_, channel_id,
+            reinterpret_cast<const uint8_t*>(pdu_data), len);
+    }
+    bool read_pdu(
+        HakoPduChannelIdType channel_id, char *pdu_data, size_t len) override
+    {
+        if (simevent_ == nullptr) return false;
+        return hako_ctl_simevent_read_pdu(simevent_, channel_id,
+            reinterpret_cast<uint8_t*>(pdu_data), len);
+    }
+    size_t pdu_size(HakoPduChannelIdType channel_id) override
+    {
+        if (simevent_ == nullptr) return 0;
+        return hako_ctl_simevent_pdu_size(simevent_, channel_id);
+    }
+    void print_master_data() override
+    {
+        if (simevent_ == nullptr) return;
+        hako_ctl_simevent_print_master_data(simevent_);
+    }
+    void print_memory_log() override
+    {
+        if (simevent_ == nullptr) return;
+        hako_ctl_simevent_print_memory_log(simevent_);
+    }
+
+private:
+    /* Opaque handle to the Rust process-lifetime singleton. Never freed. */
+    hako_simevent_handle *simevent_;
+};
+
+/*
+ * IHakoAssetController over the flat C ABI.
+ */
+class HakoAssetController : public IHakoAssetController {
+public:
+    HakoAssetController() : asset_(hako_asset_controller())
+    {
+        if (asset_ == nullptr) {
+            std::cerr << "ERROR: Rust hako_asset_controller() returned null"
+                      << std::endl;
+        }
+    }
+    ~HakoAssetController() override = default;
+
+    bool asset_register(const std::string & name, AssetCallbackType &callbacks) override
+    {
+        if (asset_ == nullptr) return false;
+        /* The three `void (*)()` slots cross as uintptr_t; 0 means "none". */
+        return hako_ctl_asset_register(asset_, name.c_str(),
+            reinterpret_cast<std::uintptr_t>(callbacks.start),
+            reinterpret_cast<std::uintptr_t>(callbacks.stop),
+            reinterpret_cast<std::uintptr_t>(callbacks.reset));
+    }
+    bool asset_register_polling(const std::string & name) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_register_polling(asset_, name.c_str());
+    }
+    HakoSimulationAssetEventType asset_get_event(const std::string & name) override
+    {
+        if (asset_ == nullptr) return HakoSimulationAssetEventType_None;
+        return static_cast<HakoSimulationAssetEventType>(
+            hako_ctl_asset_get_event(asset_, name.c_str()));
+    }
+    bool asset_unregister(const std::string & name) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_unregister(asset_, name.c_str());
+    }
+    void notify_simtime(const std::string & name, HakoTimeType simtime) override
+    {
+        if (asset_ == nullptr) return;
+        hako_ctl_asset_notify_simtime(asset_, name.c_str(),
+            static_cast<int64_t>(simtime));
+    }
+    HakoTimeType get_worldtime() override
+    {
+        if (asset_ == nullptr) return 0;
+        return static_cast<HakoTimeType>(hako_ctl_asset_get_worldtime(asset_));
+    }
+    HakoTimeType get_min_asset_time() override
+    {
+        if (asset_ == nullptr) return 0;
+        return static_cast<HakoTimeType>(hako_ctl_asset_get_min_asset_time(asset_));
+    }
+    bool start_feedback(const std::string& asset_name, bool isOk) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_start_feedback(asset_, asset_name.c_str(), isOk);
+    }
+    bool stop_feedback(const std::string& asset_name, bool isOk) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_stop_feedback(asset_, asset_name.c_str(), isOk);
+    }
+    bool reset_feedback(const std::string& asset_name, bool isOk) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_reset_feedback(asset_, asset_name.c_str(), isOk);
+    }
+    bool create_pdu_channel(HakoPduChannelIdType channel_id, size_t pdu_size) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_create_pdu_channel(asset_, channel_id, pdu_size);
+    }
+    bool create_pdu_lchannel(const std::string& robo_name,
+        HakoPduChannelIdType channel_id, size_t pdu_size) override
+    {
+        if (asset_ == nullptr) return false;
+        /* Mirror HakoAssetControllerImpl::create_pdu_lchannel: the
+         * HAKO_LOG_INFO goes through the C++ hako::log::add -> master lock,
+         * so a dead master surfaces as the catchable MasterLockStateError
+         * the runtime-error contract promises (the Rust-side log write does
+         * not take the master lock). Keep the log *before* the FFI call. */
+        HAKO_LOG_INFO("create pdu lchannel: robo_name=%s channel_id= %d pdu_size=%ld",
+            robo_name.c_str(), channel_id, pdu_size);
+        return hako_ctl_asset_create_pdu_lchannel(asset_, robo_name.c_str(), channel_id, pdu_size);
+    }
+    HakoPduChannelIdType get_pdu_channel(
+        const std::string& robo_name, HakoPduChannelIdType channel_id) override
+    {
+        if (asset_ == nullptr) return -1;
+        return static_cast<HakoPduChannelIdType>(
+            hako_ctl_asset_get_pdu_channel(asset_, robo_name.c_str(), channel_id));
+    }
+    bool is_pdu_dirty(const std::string& asset_name, const std::string& robo_name,
+        HakoPduChannelIdType channel_id) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_is_pdu_dirty(asset_, asset_name.c_str(),
+            robo_name.c_str(), channel_id);
+    }
+    bool write_pdu(const std::string& asset_name, const std::string& robo_name,
+        HakoPduChannelIdType channel_id, const char *pdu_data, size_t len) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_write_pdu(asset_, asset_name.c_str(), robo_name.c_str(),
+            channel_id, reinterpret_cast<const uint8_t*>(pdu_data), len);
+    }
+    bool write_pdu_for_external(const std::string& robo_name,
+        HakoPduChannelIdType channel_id, const char *pdu_data, size_t len) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_write_pdu_for_external(asset_, robo_name.c_str(),
+            channel_id, reinterpret_cast<const uint8_t*>(pdu_data), len);
+    }
+    bool read_pdu(const std::string& asset_name, const std::string& robo_name,
+        HakoPduChannelIdType channel_id, char *pdu_data, size_t len) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_read_pdu(asset_, asset_name.c_str(), robo_name.c_str(),
+            channel_id, reinterpret_cast<uint8_t*>(pdu_data), len);
+    }
+    bool read_pdu_for_external(const std::string& robo_name,
+        HakoPduChannelIdType channel_id, char *pdu_data, size_t len) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_read_pdu_for_external(asset_, robo_name.c_str(),
+            channel_id, reinterpret_cast<uint8_t*>(pdu_data), len);
+    }
+    void notify_read_pdu_done(const std::string& asset_name) override
+    {
+        if (asset_ == nullptr) return;
+        hako_ctl_asset_notify_read_pdu_done(asset_, asset_name.c_str());
+    }
+    void notify_write_pdu_done(const std::string& asset_name) override
+    {
+        if (asset_ == nullptr) return;
+        hako_ctl_asset_notify_write_pdu_done(asset_, asset_name.c_str());
+    }
+    bool is_pdu_sync_mode(const std::string& asset_name) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_is_pdu_sync_mode(asset_, asset_name.c_str());
+    }
+    bool is_simulation_mode() override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_is_simulation_mode(asset_);
+    }
+    bool is_pdu_created() override
+    {
+        if (asset_ == nullptr) return false;
+        /* The Rust controller only inspects the shared-memory asset_num and
+         * never fires the C++ HakoPduData::load() extension hook that
+         * populates HakoProData::service_table_ / recv_event_table_. Route
+         * through the C++ trigger first (same answer, plus the load). */
+        hako::data::pro::trigger_pdu_data_load();
+        return hako_ctl_asset_is_pdu_created(asset_);
+    }
+    bool write_pdu_nolock(const std::string& robo_name,
+        HakoPduChannelIdType channel_id, const char *pdu_data, size_t len) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_write_pdu_nolock(asset_, robo_name.c_str(),
+            channel_id, reinterpret_cast<const uint8_t*>(pdu_data), len);
+    }
+    bool read_pdu_nolock(const std::string& robo_name,
+        HakoPduChannelIdType channel_id, char *pdu_data, size_t len) override
+    {
+        if (asset_ == nullptr) return false;
+        return hako_ctl_asset_read_pdu_nolock(asset_, robo_name.c_str(),
+            channel_id, reinterpret_cast<uint8_t*>(pdu_data), len);
+    }
+
+#ifdef HAKO_CORE_EXTENSION
+    bool register_asset_extension(
+        std::shared_ptr<extension::IHakoAssetExtension> /*extension*/) override
+    {
+        /* The Rust-backed asset controller owns its pdu_data segment and
+         * does not consult the C++ extension chain; kept for ABI parity. */
+        return true;
+    }
+    std::shared_ptr<extension::IHakoAssetExtension> get_asset_extension() override
+    {
+        return nullptr;
+    }
+#endif
+
+private:
+    /* Opaque handle to the Rust process-lifetime singleton. Never freed. */
+    hako_asset_handle *asset_;
+};
+
+} // namespace hako
+
+#endif /* _HAKO_ABI_CONTROLLERS_HPP_ */
+"#;
+    write_if_changed(&abi_include_dir.join("hako_abi_controllers.hpp"), controllers);
 }
 
 /// Emit the pure-C ABI header (`hako_abi.h`), the multi-language source of truth.

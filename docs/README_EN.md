@@ -1,6 +1,6 @@
 # hakoniwa-core-rs (English)
 
-Hakoniwa-core-rs is the Rust implementation of the **core library of the simulation hub**. It uses a shared memory stack to achieve fast PDU communication and time synchronization between assets. It is shipped as a `cdylib` (`libhakoniwa_core.so`) called from the C++ side (hakoniwa-core-pro) through the cxx FFI bridge.
+Hakoniwa-core-rs is the Rust implementation of the **core library of the simulation hub**. It uses a shared memory stack to achieve fast PDU communication and time synchronization between assets. It is shipped as a `cdylib` (`libhakoniwa_core.so`) called from the C++ side (hakoniwa-core-pro) through the flat C ABI (`extern "C"`).
 
 ## Documentation
 - [API Specification](API_SPEC_EN.md)

@@ -23,10 +23,13 @@ target/hako-abi/include/
   hako_abi_clock.hpp          hako_get_clock / hako_clock_is_timeout
   hako_abi_string.hpp         hako_fixed2string / hako_string2fixed
   hako_abi_runtime_config.hpp runtime-config accessors (shm_type, paths, ...)
+  hako_abi_controllers.hpp    header-only IHako*Controller adapters
+                              (hako::HakoMasterController / HakoSimeventController
+                               / HakoAssetController over the hako_ctl_* FFI)
 ```
 
 CMake exports the directory as `HAKO_ABI_INCLUDE_DIR` and propagates it to
-every C++ consumer through the `hakoniwa_core_rs_glue` target
+every C++ consumer through the `hakoniwa_core_rs` INTERFACE target
 (`cmake/hakoniwa_core_rs.cmake`). C++ code must `#include` the generated
 headers — hand-written mirrors of Rust-owned types or utilities are
 forbidden (see the parent repo `AGENTS.md` §5/§7).

@@ -3,12 +3,12 @@
 //! This crate provides the core functionality for hakoniwa simulation hub.
 //! It manages shared memory for master/asset communication and PDU data exchange.
 
-// The cxx bridge in `api/hako_bridge.rs` exposes the FFI surface: Rust
-// `unsafe fn` bodies that receive raw pointers from C++ and dereference them
-// inside `unsafe` blocks. No `extern "C"` entry takes an unguarded raw pointer,
-// so the `not_unsafe_ptr_arg_deref` lint is not needed for this crate.
-// (The earlier hand-written `hako_extern_c.rs` `extern "C"` layer has been
-// removed in favour of the cxx bridge.)
+// The flat C ABI in `api/hako_core_ffi.rs` and `api/hako_controller_ffi.rs`
+// exposes the FFI surface: `extern "C"` bodies that receive raw pointers from
+// C and dereference them inside `unsafe` blocks after null checks. No
+// `extern "C"` entry takes an unguarded raw pointer, so the
+// `not_unsafe_ptr_arg_deref` lint is not needed for this crate. (The earlier
+// `cxx` bridge was removed: every consumer binds to the plain C ABI only.)
 
 pub mod api;
 pub mod config;

@@ -2,7 +2,7 @@
 
 [![Hakoniwa-core-rs](https://github.com/toppers/hakoniwa-core-rs/actions/workflows/build_and_test.yml/badge.svg?branch=main)](https://github.com/toppers/hakoniwa-core-rs/actions/workflows/build_and_test.yml)
 
-Hakoniwa-core-rs は **シミュレーションハブの本体** となるコアライブラリの Rust 実装です。共有メモリを利用したスタック構造により、アセット間で高速な PDU データ通信と時刻同期を実現しています。cxx FFI 経由で C++ 側（hakoniwa-core-pro）から呼ばれる `cdylib`（`libhakoniwa_core.so`）として提供されます。
+Hakoniwa-core-rs は **シミュレーションハブの本体** となるコアライブラリの Rust 実装です。共有メモリを利用したスタック構造により、アセット間で高速な PDU データ通信と時刻同期を実現しています。フラット C ABI（extern "C"）経由で C++ 側（hakoniwa-core-pro）から呼ばれる `cdylib`（`libhakoniwa_core.so`）として提供されます。
 
 ## Documentation
 - [API Specification](API_SPEC.md)

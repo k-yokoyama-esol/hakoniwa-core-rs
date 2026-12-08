@@ -8,10 +8,9 @@
 //! so the Rust controller implementations keep the same public contract.
 
 pub mod hako_asset;
-/// cxx bridge between the C++ shakoc/conductor/command layers and the Rust
-/// core controllers. The build script compiles the generated C++ header and
-/// re-exports the include path through `HAKO_CXXBRIDGE_INCLUDE_DIR`.
-pub mod hako_bridge;
+/// Flat `extern "C"` controller surface (master / simevent / asset) consumed
+/// by the C++ pro layer through cbindgen-generated header-only adapters.
+pub mod hako_controller_ffi;
 /// Flat `extern "C"` surface (master data / shm regions / PDU load trigger)
 /// consumed by the C++ pro layer without the cxx bridge.
 pub mod hako_core_ffi;

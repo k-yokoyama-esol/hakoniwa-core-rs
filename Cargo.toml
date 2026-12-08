@@ -13,7 +13,6 @@ path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-cxx = { version = "1.0", features = ["c++17"] }
 memmap2 = "0.9"
 filelock = "0.7"
 serde = { version = "1.0", features = ["derive"] }
@@ -34,7 +33,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [build-dependencies]
-cxx-build = "1.0"
 # Generates the flat C ABI header (`hako_core.h`) for the C++ pro layer from
 # the `#[no_mangle] extern "C"` surface in src/api / src/data, replacing the
 # hand-written `hako_core.hpp` mirror (see cbindgen.toml). Pinned via

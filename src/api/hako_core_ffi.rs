@@ -128,13 +128,13 @@ fn lock_slot<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// its documented failure value (false / NULL / -1 / health-failure), so a
 /// library-internal bug degrades to a C-visible error instead of killing the
 /// host process.
-fn ffi_catch<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+pub(crate) fn ffi_catch<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
 }
 
 /// Log a caught panic payload (both `&str` and `String` payloads) together
 /// with the entry-point name so the failure is diagnosable from the C++ side.
-fn ffi_panic_log(name: &str, payload: &(dyn std::any::Any + Send)) {
+pub(crate) fn ffi_panic_log(name: &str, payload: &(dyn std::any::Any + Send)) {
     let msg = if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -149,7 +149,7 @@ fn ffi_panic_log(name: &str, payload: &(dyn std::any::Any + Send)) {
 ///
 /// # Safety
 /// `ptr` must be NULL or a valid NUL-terminated C string.
-unsafe fn cstr_or(ptr: *const c_char, default: &str) -> &str {
+pub(crate) unsafe fn cstr_or(ptr: *const c_char, default: &str) -> &str {
     if ptr.is_null() {
         return default;
     }
