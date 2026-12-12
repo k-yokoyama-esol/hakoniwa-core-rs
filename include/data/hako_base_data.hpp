@@ -146,7 +146,9 @@ do { \
  *
  *   hako_abi_base_data.hpp   (src/data/hako_base_data.rs)
  *       HakoTimeSetType, HakoAssetType (HakoAssetType_Unknown.._Count),
- *       HakoAssetEntryType (field `asset_type`), HakoAssetEventType
+ *       HakoAssetEntryType (C++ field `type`; the Rust source field is
+ *       `asset_type` because `type` is a Rust keyword — build.rs renames
+ *       the emitted C++ field back to core-cpp's `type`), HakoAssetEventType
  *       (HakoAssetEventType_None.._Count), HakoAssetEntryEventType
  *       (uint32_t `pid`), HakoPduChannelType {offset,size},
  *       HakoPduChannelMapType, HakoTimeModeType (_Master/_Asset/_Num)
