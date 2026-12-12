@@ -33,6 +33,7 @@ namespace hako {
             : HakoAssetController()
         {
             this->master_data_ = master_data;
+            hako::data::pro::face_master_data() = master_data;
             hako_register_pdu_write_hooks(
                 hako::data::pro::hako_pro_on_pdu_data_before_write_trampoline,
                 hako::data::pro::hako_pro_on_pdu_data_write_trampoline);

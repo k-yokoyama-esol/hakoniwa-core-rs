@@ -17,6 +17,7 @@
  * below, so main's pro layer needs no per-backend source.
  */
 #include "hako_pro_data.hpp"
+#include "data/hako_master_data.hpp"
 #include "hako_core.h"
 
 namespace hako::data::pro {
@@ -71,6 +72,18 @@ inline void hako_pro_on_pdu_data_write_trampoline(int real_channel_id)
 }
 
 /*
+ * The master data handed to the generated controller faces at
+ * construction. The pro layer keeps its controller singletons private to
+ * hako_pro.cpp, so the faces remember the attach here; the PDU-load
+ * trigger below resolves the PDU data through it.
+ */
+inline std::shared_ptr<hako::data::HakoMasterData>& face_master_data()
+{
+    static std::shared_ptr<hako::data::HakoMasterData> master_data;
+    return master_data;
+}
+
+/*
  * The generated Rust asset controller's is_pdu_created() routes through
  * this hook so the C++ PDU load extension fires and populates
  * HakoProData::service_table_ (the Rust controller itself never consults
@@ -80,11 +93,7 @@ inline void hako_pro_on_pdu_data_write_trampoline(int real_channel_id)
  */
 inline void trigger_pdu_data_load()
 {
-    auto pro_data = hako_pro_get_data();
-    if (pro_data == nullptr) {
-        return;
-    }
-    auto master_data = pro_data->get_master_data();
+    auto master_data = face_master_data();
     if (master_data == nullptr) {
         return;
     }

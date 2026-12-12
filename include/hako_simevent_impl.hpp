@@ -29,6 +29,7 @@ namespace hako {
             : HakoSimeventController()
         {
             this->master_data_ = ptr;
+            hako::data::pro::face_master_data() = ptr;
             hako_register_pdu_hooks(
                 hako::data::pro::hako_pro_on_pdu_data_create_trampoline,
                 hako::data::pro::hako_pro_on_pdu_data_reset_trampoline);

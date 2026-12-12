@@ -29,6 +29,7 @@ namespace hako {
             : controller_()
         {
             this->master_data_ = ptr;
+            hako::data::pro::face_master_data() = ptr;
             this->sim_event_ = std::make_shared<hako::HakoSimulationEventController>(ptr);
             /* The conductor drives PDU create/reset through the Rust core,
              * so register the C++ master-extension trampolines here (#109:

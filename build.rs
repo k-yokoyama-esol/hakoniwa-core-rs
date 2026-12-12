@@ -1600,12 +1600,33 @@ fn generate_abi_data_headers(abi_include_dir: &std::path::Path) {
             .with_config(cfg)
             .generate()
             .unwrap_or_else(|e| panic!("unable to generate {header} from {src}: {e:?}"));
-        bindings.write_to_file(abi_include_dir.join(header));
+        let mut text = Vec::new();
+        bindings.write(&mut text);
+        let text = apply_abi_field_renames(header, &String::from_utf8(text).unwrap());
+        write_if_changed(&abi_include_dir.join(header), &text);
 
         // Regenerate whenever the parsed module changes.
         println!("cargo:rerun-if-changed={src}");
     }
     println!("cargo:rerun-if-changed=build.rs");
+}
+
+/// Rename generated C++ struct fields to the names the core-cpp public
+/// headers expose, so the pro layer keeps byte-identical source across both
+/// backends.
+///
+/// The Rust field `HakoAssetEntryType::asset_type` is spelled `asset_type`
+/// only because `type` is a reserved Rust keyword; core-cpp (and therefore
+/// hakoniwa-core-pro's `dump_meta.cpp`, which prints `asset.type`) uses the
+/// public name `type`. The byte offset and width are identical, so renaming
+/// the *generated C++ declaration* is a pure spelling change — the layout is
+/// still pinned by tests/abi_layout.rs on the Rust side (`asset_type`).
+fn apply_abi_field_renames(header: &str, text: &str) -> String {
+    if header != "hako_abi_base_data.hpp" {
+        return text.to_string();
+    }
+    // The field appears exactly once, in HakoAssetEntryType.
+    text.replace("HakoAssetType asset_type;", "HakoAssetType type;")
 }
 
 /// Write `content` to `path` only when it differs, so a no-op cargo build

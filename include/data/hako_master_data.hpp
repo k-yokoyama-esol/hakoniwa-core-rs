@@ -146,7 +146,7 @@ namespace hako::data {
         void update_asset_time(HakoAssetIdType id)
         {
             if ((id >= 0) && (id < HAKO_DATA_MAX_ASSET_NUM)) {
-                if (this->master_datap_->assets[id].asset_type != hako::data::HakoAssetType::HakoAssetType_Unknown) {
+                if (this->master_datap_->assets[id].type != hako::data::HakoAssetType::HakoAssetType_Unknown) {
                     this->master_datap_->assets_ev[id].update_time = hako_get_clock();
                 }
             }
@@ -176,9 +176,9 @@ namespace hako::data {
                 (this->get_asset_nolock(name) == nullptr) &&
                 (this->master_datap_->asset_num < HAKO_DATA_MAX_ASSET_NUM)) {
                 for (int i = 0; i < HAKO_DATA_MAX_ASSET_NUM; i++) {
-                    if (this->master_datap_->assets[i].asset_type == hako::data::HakoAssetType::HakoAssetType_Unknown) {
+                    if (this->master_datap_->assets[i].type == hako::data::HakoAssetType::HakoAssetType_Unknown) {
                         this->master_datap_->assets[i].id = i;
-                        this->master_datap_->assets[i].asset_type = type;
+                        this->master_datap_->assets[i].type = type;
                         if (type == hako::data::HakoAssetType::HakoAssetType_Outside) {
 
                         }
@@ -214,7 +214,7 @@ namespace hako::data {
             HakoAssetIdType id = -1;
             pid_type pid = hako_current_pid();
             for (int i = 0; i < HAKO_DATA_MAX_ASSET_NUM; i++) {
-                if (this->master_datap_->assets[i].asset_type != HakoAssetType_Unknown) {
+                if (this->master_datap_->assets[i].type != HakoAssetType_Unknown) {
                     if (this->master_datap_->assets_ev[i].pid == (uint32_t)pid) {
                         id = i;
                         break;
@@ -230,7 +230,7 @@ namespace hako::data {
             if ((this->master_datap_->state == HakoSimulationStateType_Stopped) || (this->master_datap_->state == HakoSimulationStateType_Error)) {
                 HakoAssetEntryType *entry = this->get_asset_nolock(name);
                 if (entry != nullptr) {
-                    entry->asset_type = hako::data::HakoAssetType::HakoAssetType_Unknown;
+                    entry->type = hako::data::HakoAssetType::HakoAssetType_Unknown;
                     this->master_datap_->asset_num--;
                     ret = true;
                 }
@@ -241,7 +241,7 @@ namespace hako::data {
         HakoAssetEntryType *get_asset(HakoAssetIdType id)
         {
             if ((id >= 0) && (id < HAKO_DATA_MAX_ASSET_NUM)) {
-                if (this->master_datap_->assets[id].asset_type != hako::data::HakoAssetType::HakoAssetType_Unknown) {
+                if (this->master_datap_->assets[id].type != hako::data::HakoAssetType::HakoAssetType_Unknown) {
                     return &this->master_datap_->assets[id];
                 }
             }
@@ -250,7 +250,7 @@ namespace hako::data {
         HakoAssetEntryEventType *get_asset_event_nolock(HakoAssetIdType id)
         {
             if ((id >= 0) && (id < HAKO_DATA_MAX_ASSET_NUM)) {
-                if (this->master_datap_->assets[id].asset_type != hako::data::HakoAssetType::HakoAssetType_Unknown) {
+                if (this->master_datap_->assets[id].type != hako::data::HakoAssetType::HakoAssetType_Unknown) {
                     return &this->master_datap_->assets_ev[id];
                 }
             }
@@ -270,7 +270,7 @@ namespace hako::data {
             bool ret = true;
             for (int i = 0; i < HAKO_DATA_MAX_ASSET_NUM; i++) {
                 HakoAssetEntryType &entry = this->master_datap_->assets[i];
-                if (entry.asset_type == hako::data::HakoAssetType::HakoAssetType_Unknown) {
+                if (entry.type == hako::data::HakoAssetType::HakoAssetType_Unknown) {
                     continue;
                 }
                 else if (this->master_datap_->assets_ev[i].event_feedback == false) {
@@ -295,7 +295,7 @@ namespace hako::data {
         {
             for (int i = 0; i < HAKO_DATA_MAX_ASSET_NUM; i++) {
                 HakoAssetEntryType &entry = this->master_datap_->assets[i];
-                if (entry.asset_type == hako::data::HakoAssetType::HakoAssetType_Unknown) {
+                if (entry.type == hako::data::HakoAssetType::HakoAssetType_Unknown) {
                     continue;
                 }
                 else if (entry.name.len != name.length()) {
@@ -313,7 +313,7 @@ namespace hako::data {
             //this->lock();
             for (int i = 0; i < HAKO_DATA_MAX_ASSET_NUM; i++) {
                 HakoAssetEntryType &entry = this->master_datap_->assets[i];
-                if (entry.asset_type == hako::data::HakoAssetType::HakoAssetType_Unknown) {
+                if (entry.type == hako::data::HakoAssetType::HakoAssetType_Unknown) {
                     continue;
                 }                
                 asset_times.push_back(this->master_datap_->assets_ev[i].ctime);
@@ -325,7 +325,7 @@ namespace hako::data {
             this->lock();
             for (int i = 0; i < HAKO_DATA_MAX_ASSET_NUM; i++) {
                 HakoAssetEntryType &entry = this->master_datap_->assets[i];
-                if (entry.asset_type == hako::data::HakoAssetType::HakoAssetType_Unknown) {
+                if (entry.type == hako::data::HakoAssetType::HakoAssetType_Unknown) {
                     continue;
                 }
                 std::shared_ptr<std::string> asset_name = hako::utils::hako_fixed2string(entry.name);
@@ -373,8 +373,8 @@ namespace hako::data {
             std::cout << "asset_num = " << this->master_datap_->asset_num << std::endl;
             for (int i = 0; i < HAKO_DATA_MAX_ASSET_NUM; i++) {
                 std::cout << "assets[" << i << "].id = " << this->master_datap_->assets[i].id << std::endl;
-                std::cout << "assets[" << i << "].type = " << this->master_datap_->assets[i].asset_type << std::endl;
-                if (this->master_datap_->assets[i].asset_type != HakoAssetType_Unknown) {
+                std::cout << "assets[" << i << "].type = " << this->master_datap_->assets[i].type << std::endl;
+                if (this->master_datap_->assets[i].type != HakoAssetType_Unknown) {
                     std::cout << "assets[" << i << "].name = " << std::string(this->master_datap_->assets[i].name.data) << std::endl;
                     std::cout << "assets_ev[" << i << "].pid = " << this->master_datap_->assets_ev[i].pid << std::endl;
                     std::cout << "assets_ev[" << i << "].ctime = " << this->master_datap_->assets_ev[i].ctime << std::endl;
@@ -390,7 +390,7 @@ namespace hako::data {
             std::cout << "pdu_meta_data.pdu_sync_asset_id = " << this->master_datap_->pdu_meta_data.pdu_sync_asset_id << std::endl;
             std::cout << "pdu_meta_data.channel_num = " << this->master_datap_->pdu_meta_data.channel_num << std::endl;
             for (int i = 0; i < HAKO_DATA_MAX_ASSET_NUM; i++) {
-                if (this->master_datap_->assets[i].asset_type != HakoAssetType_Unknown) {
+                if (this->master_datap_->assets[i].type != HakoAssetType_Unknown) {
                     std::cout << "pdu_meta_data.asset_pdu_check_status[" << i << "] = " << this->master_datap_->pdu_meta_data.asset_pdu_check_status[i] << std::endl;
                     std::cout << "pdu_meta_data.asset_pdu_check_status[" << i << "] = " << this->master_datap_->pdu_meta_data.asset_pdu_check_status[i] << std::endl;
                 }
