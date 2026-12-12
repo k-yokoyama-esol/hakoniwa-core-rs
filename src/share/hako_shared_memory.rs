@@ -142,6 +142,9 @@ impl HakoSharedMemory {
             .read(true)
             .write(true)
             .create(true)
+            // Explicit: keep existing bytes (the default, and the whole point
+            // of the grow-only path above). Silences clippy::suspicious_open_options.
+            .truncate(false)
             .open(&path)?;
         if file.metadata()?.len() < total_size as u64 {
             file.set_len(total_size as u64)?;
