@@ -1626,7 +1626,15 @@ fn apply_abi_field_renames(header: &str, text: &str) -> String {
         return text.to_string();
     }
     // The field appears exactly once, in HakoAssetEntryType.
-    text.replace("HakoAssetType asset_type;", "HakoAssetType type;")
+    let renamed = text.replace("HakoAssetType asset_type;", "HakoAssetType type;");
+    assert!(
+        renamed != text,
+        "hako_abi_base_data.hpp no longer contains `HakoAssetType asset_type;` — \
+         the cbindgen output changed and the core-cpp field-name compat rename \
+         (apply_abi_field_renames) must be updated, otherwise hakoniwa-core-pro's \
+         dump_meta.cpp (asset.type) silently stops compiling."
+    );
+    renamed
 }
 
 /// Write `content` to `path` only when it differs, so a no-op cargo build
