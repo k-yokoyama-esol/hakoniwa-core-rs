@@ -119,17 +119,42 @@ fn publish_compatibility_faces(manifest_dir: &std::path::Path, abi_include_dir: 
     if !faces_dir.is_dir() {
         return;
     }
-    copy_faces_recursive(&faces_dir, &faces_dir, abi_include_dir);
+    let mut published = Vec::new();
+    copy_faces_recursive(&faces_dir, &faces_dir, abi_include_dir, &mut published);
+    // Remove faces published by a previous build that no longer exist in
+    // include/: a stale copy in target/hako-abi/include would otherwise keep
+    // satisfying old #includes after a face is renamed or deleted.
+    let manifest_path = abi_include_dir.join(".faces-manifest");
+    if let Ok(previous) = std::fs::read_to_string(&manifest_path) {
+        for rel in previous.lines() {
+            if !rel.is_empty() && !published.iter().any(|p| p == rel) {
+                let stale = abi_include_dir.join(rel);
+                if stale.is_file() {
+                    std::fs::remove_file(&stale).unwrap_or_else(|e| {
+                        panic!("cannot remove stale face {}: {e}", stale.display())
+                    });
+                }
+            }
+        }
+    }
+    published.sort();
+    std::fs::write(&manifest_path, format!("{}\n", published.join("\n")))
+        .expect("cannot write the faces manifest");
     // Re-publish whenever any face changes.
     println!("cargo:rerun-if-changed=include");
 }
 
-fn copy_faces_recursive(root: &std::path::Path, dir: &std::path::Path, out_root: &std::path::Path) {
+fn copy_faces_recursive(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    out_root: &std::path::Path,
+    published: &mut Vec<String>,
+) {
     for entry in std::fs::read_dir(dir).expect("cannot read the faces directory") {
         let entry = entry.expect("cannot read a faces entry");
         let path = entry.path();
         if path.is_dir() {
-            copy_faces_recursive(root, &path, out_root);
+            copy_faces_recursive(root, &path, out_root, published);
             continue;
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -137,6 +162,8 @@ fn copy_faces_recursive(root: &std::path::Path, dir: &std::path::Path, out_root:
             continue;
         }
         let rel = path.strip_prefix(root).expect("face path outside the faces root");
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        published.push(rel_str.clone());
         let dest = out_root.join(rel);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).expect("cannot create the face output directory");
