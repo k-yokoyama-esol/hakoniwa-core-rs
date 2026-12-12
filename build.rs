@@ -97,6 +97,54 @@ fn generate_c_abi_header() {
 
     generate_abi_data_headers(&abi_include_dir);
     generate_cpp_wrappers(&abi_include_dir);
+    publish_compatibility_faces(&manifest_dir, &abi_include_dir);
+}
+
+/// Copy the crate's C++ compatibility faces into the generated ABI include root.
+///
+/// The `include/` tree holds the *core-cpp-compatible* C++ headers
+/// (`hako.hpp`, `hako_master.hpp`, `hako_master_impl.hpp`,
+/// `data/hako_master_data.hpp`, `utils/hako_share/*`, ...): the stable names
+/// the hakoniwa-core-pro layer has always included. They are thin wrappers
+/// over the generated `hako_abi_*.hpp` adapters + the flat C ABI, so the pro
+/// layer compiles the *same* source against either the C++ reference core or
+/// this Rust core — the backend switch is an include-path + link-line change
+/// (see hakoniwa-core-pro `HAKO_CORE_IMPL`), not a source rewrite.
+///
+/// Copying (instead of generating from Rust sources) keeps the faces
+/// reviewable as normal C++ headers; they are still *published by the crate*,
+/// so consumers only ever need `target/hako-abi/include`.
+fn publish_compatibility_faces(manifest_dir: &std::path::Path, abi_include_dir: &std::path::Path) {
+    let faces_dir = manifest_dir.join("include");
+    if !faces_dir.is_dir() {
+        return;
+    }
+    copy_faces_recursive(&faces_dir, &faces_dir, abi_include_dir);
+    // Re-publish whenever any face changes.
+    println!("cargo:rerun-if-changed=include");
+}
+
+fn copy_faces_recursive(root: &std::path::Path, dir: &std::path::Path, out_root: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).expect("cannot read the faces directory") {
+        let entry = entry.expect("cannot read a faces entry");
+        let path = entry.path();
+        if path.is_dir() {
+            copy_faces_recursive(root, &path, out_root);
+            continue;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        if !name.ends_with(".hpp") && !name.ends_with(".h") {
+            continue;
+        }
+        let rel = path.strip_prefix(root).expect("face path outside the faces root");
+        let dest = out_root.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).expect("cannot create the face output directory");
+        }
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read face {}: {e}", path.display()));
+        write_if_changed(&dest, &content);
+    }
 }
 
 /// Emit the generated C++ convenience headers (RAII / exception adapters)
