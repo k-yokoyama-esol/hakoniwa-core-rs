@@ -18,6 +18,10 @@ fn main() {
     // silently keep the stale layout (ABI mismatch with the C++ side).
     println!("cargo:rerun-if-env-changed=HAKO_DATA_MAX_ASSET_NUM");
     println!("cargo:rerun-if-env-changed=HAKO_PDU_CHANNEL_MAX");
+    // The ABI include root is an environment override (see
+    // generate_c_abi_header); moving it (e.g. a relocated CMake build tree)
+    // must re-publish the generated headers at the new location.
+    println!("cargo:rerun-if-env-changed=HAKO_ABI_INCLUDE_DIR");
     // A re-run alone does not dirty the crate when the script output is
     // identical, and `option_env!` is evaluated by rustc. Feed the current
     // values through a changing `rustc-env` fingerprint so any limit change
@@ -45,13 +49,31 @@ fn main() {
 /// include path of every C++ consumer.
 fn generate_c_abi_header() {
     let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    // OUT_DIR = <target>/<profile>/build/<pkg>/<hash>/out -> <target>.
-    let target_dir = std::path::Path::new(&std::env::var("OUT_DIR").unwrap())
-        .ancestors()
-        .nth(5)
-        .expect("OUT_DIR is not under the cargo target directory")
-        .to_path_buf();
-    let abi_include_dir = target_dir.join("hako-abi").join("include");
+    // Preferred: an explicit HAKO_ABI_INCLUDE_DIR override. Host build
+    // systems pass it through the build-script environment (hakoniwa-core-pro
+    // builds this crate through Corrosion and points it at a directory inside
+    // the CMake build tree), so the generated headers live with the rest of
+    // the build artifacts instead of the crate's own target/.
+    // Fallback: the effective CARGO_TARGET_DIR as exported by cargo. The
+    // OUT_DIR walk cannot be used for that: with `cargo build --target ...`
+    // the layout gains a triple level (<target>/<triple>/<profile>/build/),
+    // so the ancestor count differs from a plain build.
+    let abi_include_dir = std::env::var("HAKO_ABI_INCLUDE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let target_dir = std::env::var("CARGO_TARGET_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| {
+                    // OUT_DIR = <target>/<profile>/build/<pkg>/<hash>/out
+                    // -> <target> (plain host build; the historical layout).
+                    std::path::Path::new(&std::env::var("OUT_DIR").unwrap())
+                        .ancestors()
+                        .nth(5)
+                        .expect("OUT_DIR is not under the cargo target directory")
+                        .to_path_buf()
+                });
+            target_dir.join("hako-abi").join("include")
+        });
     std::fs::create_dir_all(&abi_include_dir).expect("cannot create hako-abi include dir");
 
     let config_path = manifest_dir.join("cbindgen.toml");

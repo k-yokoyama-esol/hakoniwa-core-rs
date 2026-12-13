@@ -1,16 +1,20 @@
 # Hakoniwa core FFI / ABI contract
 
-`libhakoniwa_core.so` (built from this crate by CMake at configure time)
-exposes a **flat C ABI** as its only public interface. Every consumer
-language binds to that single surface; nothing else in the crate is stable.
+`libhakoniwa_core.so` (built from this crate by cargo — standalone, or through
+Corrosion as part of the hakoniwa-core-pro CMake build) exposes a **flat C
+ABI** as its only public interface. Every consumer language binds to that
+single surface; nothing else in the crate is stable.
 
 ## Generated artifacts
 
 `build.rs` runs cbindgen 0.29 (`cbindgen.toml`) plus small hand-written
 templates and emits everything into a profile-independent directory:
+`$HAKO_ABI_INCLUDE_DIR` when the host build system sets it (hakoniwa-core-pro
+points it inside the CMake build tree), otherwise `<cargo target
+dir>/hako-abi/include`:
 
 ```
-target/hako-abi/include/
+hako-abi/include/
   hako_abi.h                  pure C — multi-language source of truth
   hako_core.h                 C++ twin (extern "C" wrapper, using aliases)
   hako_abi_types.hpp          HakoTimeType / HakoFixedStringType / enums
