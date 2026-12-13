@@ -10,7 +10,7 @@
  * Global primitive types and simulation enums.
  *
  * These are GENERATED from the Rust core (`src/types/hako_types.rs`) during
- * `cargo build` — see hakoniwa-core-rs/build.rs and target/hako-abi/include/
+ * `cargo build` — see hakoniwa-core-rs/build.rs and the generated
  * hako_abi_types.hpp (reached through the hakoniwa_core_rs PUBLIC include
  * path). The Rust definitions own the shared-memory layout, so the C++ side
  * must not mirror them.

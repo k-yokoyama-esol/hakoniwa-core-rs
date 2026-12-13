@@ -7,8 +7,7 @@
 // exposes the FFI surface: `extern "C"` bodies that receive raw pointers from
 // C and dereference them inside `unsafe` blocks after null checks. No
 // `extern "C"` entry takes an unguarded raw pointer, so the
-// `not_unsafe_ptr_arg_deref` lint is not needed for this crate. (The earlier
-// `cxx` bridge was removed: every consumer binds to the plain C ABI only.)
+// `not_unsafe_ptr_arg_deref` lint is not needed for this crate.
 
 pub mod api;
 pub mod config;

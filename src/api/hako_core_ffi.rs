@@ -12,10 +12,9 @@
 //! [`hako_master_create`] / [`hako_master_load`] install a
 //! process-lifetime [`HakoMasterData`] wrapper (the FFI analogue of the C++
 //! `static std::shared_ptr<HakoMasterData> master_data_ptr` in
-//! `hako_pro.cpp`). It is a *separate mapping* from the cxx-bridge
-//! controllers' singleton (`hako::hako_impl::MASTER_DATA`), exactly as the C++
-//! pro layer's instance is separate from the Rust controllers' instance in
-//! the current hybrid runtime.
+//! `hako_pro.cpp`). It is a *separate mapping* from the controllers' singleton
+//! (`hako::hako_impl::MASTER_DATA`), exactly as the C++ pro layer's instance
+//! is separate from the Rust controllers' instance in the hybrid runtime.
 //!
 //! All entry points take the slot mutex for the duration of the call, so a
 //! blocking `lock()` (flock master lock) serialises other FFI calls on the

@@ -3,10 +3,10 @@
 //! The public FFI surface is a flat C ABI (`#[no_mangle] extern "C"` +
 //! `#[repr(C)]` + opaque handles). cbindgen renders that surface into
 //! declaration headers (`hako_core.h` for C++, `hako_abi.h` for every other
-//! language) plus header-only C++ adapter wrappers, all emitted under
-//! `target/hako-abi/include` and exported via `HAKO_ABI_INCLUDE_DIR`.
-//! There is no C++-ABI bridge (the former `cxx` integration was removed):
-//! foreign languages bind to the C headers and the `cdylib` only.
+//! language) plus header-only C++ adapter wrappers, all emitted into the
+//! generated ABI include root (`$HAKO_ABI_INCLUDE_DIR`, else
+//! `<cargo target dir>/hako-abi/include`).
+//! Foreign languages bind to the C headers and the `cdylib` only.
 
 fn main() {
     // Re-run whenever the build script itself changes.
@@ -110,7 +110,7 @@ fn generate_c_abi_header() {
 
     // Export the pure-C header path explicitly: future Python/Node binding
     // builds read this to locate the ABI source-of-truth without hard-coding
-    // the `target/hako-abi/include` layout.
+    // the generated include-root layout.
     let abi_header_c = abi_include_dir.join("hako_abi.h");
     println!(
         "cargo:rustc-env=HAKO_ABI_HEADER_C={}",
@@ -135,7 +135,7 @@ fn generate_c_abi_header() {
 ///
 /// Copying (instead of generating from Rust sources) keeps the faces
 /// reviewable as normal C++ headers; they are still *published by the crate*,
-/// so consumers only ever need `target/hako-abi/include`.
+/// so consumers only ever need the generated ABI include root.
 fn publish_compatibility_faces(manifest_dir: &std::path::Path, abi_include_dir: &std::path::Path) {
     let faces_dir = manifest_dir.join("include");
     if !faces_dir.is_dir() {
@@ -144,7 +144,7 @@ fn publish_compatibility_faces(manifest_dir: &std::path::Path, abi_include_dir: 
     let mut published = Vec::new();
     copy_faces_recursive(&faces_dir, &faces_dir, abi_include_dir, &mut published);
     // Remove faces published by a previous build that no longer exist in
-    // include/: a stale copy in target/hako-abi/include would otherwise keep
+    // include/: a stale copy in the ABI include root would otherwise keep
     // satisfying old #includes after a face is renamed or deleted.
     let manifest_path = abi_include_dir.join(".faces-manifest");
     if let Ok(previous) = std::fs::read_to_string(&manifest_path) {
@@ -1057,10 +1057,9 @@ inline bool hako_config_asset_timeout_usec(int64_t &timeout_usec)
  *
  * **GENERATED — do not edit.** Emitted by hakoniwa-core-rs `build.rs` from
  * the controller FFI surface (`src/api/hako_controller_ffi.rs`, declarations
- * in `hako_core.h`). These replace the hand-written cxx-backed shims: every
- * method forwards to `libhakoniwa_core.so` through plain `extern "C"` calls,
- * so *no* extra .cpp file is compiled into any consumer (`hako`, `shakoc`,
- * `conductor`, ...) and no `rust::` runtime types cross the boundary.
+ * in `hako_core.h`). Every method forwards to `libhakoniwa_core.so` through
+ * plain `extern "C"` calls, so *no* extra .cpp file is compiled into any
+ * consumer (`hako`, `shakoc`, `conductor`, ...).
  *
  * The Rust controllers are process-lifetime singletons behind opaque
  * handles; the handles are never freed here. A null handle (master segment

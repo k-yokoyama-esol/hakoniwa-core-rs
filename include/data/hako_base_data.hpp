@@ -139,8 +139,8 @@ do { \
  * Base shared-memory records (`hako::data`).
  *
  * GENERATED from the Rust core during `cargo build` — see
- * hakoniwa-core-rs/build.rs and target/hako-abi/include/ (reached through
- * the hakoniwa_core_rs PUBLIC include path). The Rust `repr(C)` definitions
+ * hakoniwa-core-rs/build.rs and the generated ABI include root (reached
+ * through the hakoniwa_core_rs PUBLIC include path). The Rust `repr(C)` definitions
  * own the layout (pinned by hakoniwa-core-rs/tests/abi_layout.rs), so the
  * C++ side must not mirror them:
  *

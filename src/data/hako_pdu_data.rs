@@ -14,19 +14,11 @@ use std::cmp::min;
 use std::ptr;
 use std::sync::atomic::Ordering;
 
-/// Reinterpret a plain shared-memory `bool` field as an `AtomicBool`.
-///
-/// The cross-process fields of `HakoPduMetaDataType` are declared as plain
-/// `bool`/`u32` to mirror the C++ struct layout, exactly like the C++ side,
-/// which reaches for `std::atomic_ref`/`__atomic_*` at every access. All
-/// atomic access to those fields goes through these helpers so that the
-/// spin-handshake and version counters below have well-defined semantics.
 // Reinterpret a plain shared-memory `bool`/`u32` field as an atomic view.
-// `from_ptr` is `unsafe` (it trusts the pointer is aligned and points at a
-// live atomic-compatible cell); the pointer always comes from
-// `ptr::addr_of!(self.meta_mut().<field>)`, i.e. an in-bounds field of the
-// mapped struct, so the safety condition holds at every call site. The unsafe
-// is encapsulated here so callers read/write through ordinary safe methods.
+// The pointer always comes from `ptr::addr_of!(self.meta_mut().<field>)`, i.e.
+// an in-bounds field of the mapped struct, so `from_ptr`'s safety condition
+// holds at every call site. The unsafe is encapsulated here so callers
+// read/write through ordinary safe methods.
 macro_rules! shm_bool {
     ($p:expr) => {
         // SAFETY: `$p` is `addr_of!` of a `bool` field of the mapped meta-data
@@ -42,14 +34,12 @@ macro_rules! shm_u32 {
     };
 }
 
-/// Spin-and-yield backoff, mirroring the C++ `hako_cpu_relax_backoff()`:
-/// pause the CPU pipeline, and after 64 spins yield the thread.
 /// Whether `channel_id` is a usable channel index.
 ///
 /// The upper bound alone is not enough: the C++ lookup helpers return -1 for
 /// an unknown channel (`hako::data::HakoPduData::get_pdu_channel`), and a
 /// negative id casts to a huge `usize` and panics the slice index. Callers on
-/// the FFI/cxx paths hand these ids straight in, so both bounds are checked.
+/// the FFI paths hand these ids straight in, so both bounds are checked.
 #[inline]
 fn channel_in_bounds(channel_id: HakoPduChannelIdType) -> bool {
     channel_id >= 0 && (channel_id as usize) < HAKO_PDU_CHANNEL_MAX

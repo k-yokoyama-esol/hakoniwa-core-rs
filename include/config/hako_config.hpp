@@ -7,7 +7,7 @@
  * The numeric constants are GENERATED from the Rust core (the owner of the
  * shared-memory layout) during `cargo build` and reach this header through
  * the `hakoniwa_core_rs` PUBLIC include path (hakoniwa-core-rs/build.rs ->
- * target/hako-abi/include):
+ * the generated ABI include root):
  *
  *   hako_abi_limits.h   HAKO_DATA_MAX_ASSET_NUM / HAKO_PDU_CHANNEL_MAX
  *                       (#ifndef-guarded, so the CMake -D definitions win)

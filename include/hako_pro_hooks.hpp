@@ -5,7 +5,7 @@
  * hako_pro_hooks.hpp — C++ extension-hook trampolines for the Rust core.
  *
  * **Provided by hakoniwa-core-rs** (copied by build.rs into the generated
- * ABI include root, target/hako-abi/include). In the cpp backend these
+ * ABI include root). In the cpp backend these
  * hooks fire *inside* the core (hakoniwa-core-cpp calls
  * IHakoMasterExtension::on_pdu_data_create / on_pdu_data_reset and
  * IHakoAssetExtension::on_pdu_data_before_write / on_pdu_data_write from

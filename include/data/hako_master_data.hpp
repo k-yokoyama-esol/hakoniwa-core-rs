@@ -17,7 +17,7 @@ namespace hako::data {
     /*
      * `HakoMasterDataType` (and the PDU meta / log records it embeds) are
      * GENERATED from the Rust core — see
-     * target/hako-abi/include/hako_abi_master_data.hpp (pulled in through
+     * the generated hako_abi_master_data.hpp (pulled in through
      * data/hako_base_data.hpp). The Rust `repr(C)` definition owns the
      * shared-memory layout (pinned by hakoniwa-core-rs/tests/abi_layout.rs):
      * `master_pid` / `assets_ev[].pid` are plain uint32_t there, which is

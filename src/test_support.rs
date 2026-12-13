@@ -28,10 +28,9 @@ use std::sync::{Mutex, MutexGuard};
 /// let _serial = config_serial_lock();
 /// ```
 ///
-/// A test that panics while holding the mutex poisons it, which would make
-/// every later holder fail spuriously. Tests are independent, so the guard is
-/// recovered from the poisoned `LockResult` via `into_inner` instead of
-/// propagating the failure.
+/// A test that panics while holding the mutex poisons it; tests are
+/// independent, so the guard is recovered from the poisoned `LockResult`
+/// instead of propagating the failure.
 #[cfg(test)]
 pub fn config_serial_lock() -> MutexGuard<'static, ()> {
     static SERIAL: Mutex<()> = Mutex::new(());

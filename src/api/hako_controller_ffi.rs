@@ -1,13 +1,11 @@
 //! Flat `extern "C"` surface for the three core controllers.
 //!
-//! This replaces the former `#[cxx::bridge]` module (`hako_bridge.rs`). The
-//! C++ pro layer (`hako` / `shakoc` / `conductor`) drives the master,
-//! simulation-event and asset controllers through these plain-C entry points
-//! instead of a C++-ABI cxx shim, so the *only* interface foreign languages
-//! bind to stays the flat C ABI (`hako_abi.h` / `hako_core.h`). The C++
-//! adapter classes are generated from this module by cbindgen
-//! (`build.rs` -> `hako_abi_controllers.hpp`), so no hand-written shim and no
-//! `rust::String` / `rust::Vec` runtime is compiled into any consumer.
+//! The C++ pro layer (`hako` / `shakoc` / `conductor`) drives the master,
+//! simulation-event and asset controllers through these plain-C entry points,
+//! so the *only* interface foreign languages bind to stays the flat C ABI
+//! (`hako_abi.h` / `hako_core.h`). The C++ adapter classes are generated from
+//! this module by cbindgen (`build.rs` -> `hako_abi_controllers.hpp`), so no
+//! hand-written shim is compiled into any consumer.
 //!
 //! # Ownership model
 //!

@@ -78,7 +78,7 @@ pub fn notify(
     };
     // The conductor can free an asset slot concurrently (asset-timeout
     // unregister); a missing slot is a lost notify, not a panic — the caller
-    // (simevent start/stop/reset) runs across the cxx boundary.
+    // (simevent start/stop/reset) crosses an FFI boundary into Rust.
     let Some((asset_pid, semid, asset)) = captured else {
         hako_log(
             "WARN",
@@ -464,7 +464,7 @@ mod tests {
 
         let before = FIRED.load(Ordering::SeqCst);
         // Unregistered asset id: the event slot lookup fails; notify must
-        // log and return (A6 regression), never panic across the cxx boundary.
+        // log and return (A6 regression), never panic across the FFI boundary.
         notify(master.as_ptr(), 3, HakoAssetEventType::Start);
         assert_eq!(FIRED.load(Ordering::SeqCst), before);
 

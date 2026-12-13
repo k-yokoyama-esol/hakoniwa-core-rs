@@ -12,19 +12,7 @@ use crate::types::hako_types::HakoSimulationStateType;
 
 /// Return `true` when the conductor's event handling has work for the given
 /// simulation state (assets' feedback, timeouts) and should take the master
-/// lock to do it.
-///
-/// ```ignore
-/// // C++ reference:
-/// switch (state) {
-///     case HakoSim_Runnable:
-///     case HakoSim_Stopping:
-///     case HakoSim_Resetting:
-///         return true;
-///     default:
-///         return false;
-/// }
-/// ```
+/// lock to do it — the states the C++ reference handles in its switch.
 pub fn sim_event_needs_handling(state: HakoSimulationStateType) -> bool {
     matches!(
         state,

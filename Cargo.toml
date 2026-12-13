@@ -34,9 +34,8 @@ windows-sys = { version = "0.61", features = [
 
 [build-dependencies]
 # Generates the flat C ABI header (`hako_core.h`) for the C++ pro layer from
-# the `#[no_mangle] extern "C"` surface in src/api / src/data, replacing the
-# hand-written `hako_core.hpp` mirror (see cbindgen.toml). Pinned via
-# Cargo.lock exactly like cxx-build, so the header always matches the crate.
+# the `#[no_mangle] extern "C"` surface in src/api / src/data (see
+# cbindgen.toml). Pinned via Cargo.lock so the header always matches the crate.
 cbindgen = "0.29"
 
 [dev-dependencies]

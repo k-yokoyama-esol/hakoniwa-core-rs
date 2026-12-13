@@ -5,7 +5,7 @@
  * hako_master_impl.hpp — core-cpp-compatible C++ face over the Rust core.
  *
  * **Provided by hakoniwa-core-rs** (copied by build.rs into the generated
- * ABI include root, target/hako-abi/include). In the cpp backend this name
+ * ABI include root). In the cpp backend this name
  * resolves inside hakoniwa-core-cpp; in the rs backend it resolves here, so
  * the pro layer compiles the same source against either core.
  *

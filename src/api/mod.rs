@@ -12,7 +12,7 @@ pub mod hako_asset;
 /// by the C++ pro layer through cbindgen-generated header-only adapters.
 pub mod hako_controller_ffi;
 /// Flat `extern "C"` surface (master data / shm regions / PDU load trigger)
-/// consumed by the C++ pro layer without the cxx bridge.
+/// consumed by the C++ pro layer through cbindgen-generated declarations.
 pub mod hako_core_ffi;
 /// Thread-local last-error bridge (code + message) shared by every language
 /// binding: outcome codes cross the boundary, details are fetched here.

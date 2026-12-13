@@ -1,27 +1,19 @@
 //! Leveled logging API.
 //!
 //! Rust port of the C++ `hako::log::add` (declared in `include/hako_log.hpp`).
-//!
-//! The C++ implementation appends a leveled log entry into the log queue that
-//! lives inside the process-wide [`HakoMasterData`] shared-memory segment. This
-//! port mirrors that design: `add()` takes a global handle to the current
-//! master data, refuses to log while the data-exclusive master lock is held
-//! (the shared-memory log queue is protected by that lock, so appending to it
-//! from a lock holder would deadlock or corrupt the queue), and otherwise
-//! forwards the formatted entry to
-//! [`HakoMasterData::add_log_internal`].
-//!
-//! Callers use the [`HAKO_LOG_INFO`] / [`HAKO_LOG_WARN`] / [`HAKO_LOG_ERROR`]
-//! helpers, which expand to a call to [`add`] with the file, line and function
-//! fixed up — exactly as the C++ `#define` macros do.
+//! Like the C++ implementation, `add()` appends a leveled entry into the log
+//! queue inside the process-wide [`HakoMasterData`] shared-memory segment.
 //!
 //! # Safety / locking contract
 //!
-//! The C++ header documents in Japanese that this API must **not** be called
-//! from within a lock section: it does so because
-//! [`HakoMasterData::add_log_internal`] appends into a queue guarded by the
-//! master lock. [`add`] honors that contract by checking [`HakoMasterData::is_locked`]
-//! and discarding the entry (printing a warning to stderr) when a lock is held.
+//! The queue is guarded by the data-exclusive master lock, so this API must
+//! **not** be called from within a lock section (the C++ header documents the
+//! same rule). [`add`] honors it by checking [`HakoMasterData::is_locked`]
+//! and discarding the entry (with a stderr warning) when a lock is held.
+//!
+//! Callers use the [`hako_log_info!`] / [`hako_log_warn!`] / [`hako_log_error!`]
+//! helpers, which expand to a call to [`add`] with the file, line and function
+//! filled in — exactly as the C++ `#define` macros do.
 
 use crate::config::HAKO_LOGGER_DIRPATH;
 use crate::data::hako_master_data::HakoMasterData;
